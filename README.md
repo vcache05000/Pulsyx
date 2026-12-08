@@ -4,8 +4,24 @@ Pulsyx streams whatever your Windows PC is playing to a phone, tablet, or laptop
 
 ## Screenshots
 
-<img src="screenshots/pc_broadcast.png" alt="Pulsyx Windows host app on the Broadcast view, with live levels and a pairing QR code" height="360" />
-<img src="screenshots/web_mobile.PNG" alt="Pulsyx web player on a phone" height="360" />
+<table>
+  <thead>
+    <tr>
+      <th width="72%">Windows</th>
+      <th width="28%">Client</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>
+        <img src="screenshots/pc_broadcast.png" alt="Pulsyx Windows host app on the Broadcast view, with live levels and a pairing QR code" width="100%" />
+      </td>
+      <td>
+        <img src="screenshots/web_mobile.PNG" alt="Pulsyx web player on a phone" width="100%" />
+      </td>
+    </tr>
+  </tbody>
+</table>
 
 ## Quick start
 
