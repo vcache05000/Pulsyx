@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#141413" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.json" />
+  <title>Pulsyx</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="command-rail" aria-label="Pulsyx controls">
+      <div class="rail-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+              <rect x="3" y="9" width="3" height="6" rx="0.5" fill="currentColor" />
+              <rect x="8.5" y="4.5" width="3" height="15" rx="0.5" fill="#c9331a" />
+              <rect x="14" y="7" width="3" height="10" rx="0.5" fill="currentColor" />
+              <rect x="19.5" y="9" width="3" height="6" rx="0.5" fill="#c9331a" />
+            </svg>
+          </div>
+          <span class="brand-name">Pulsyx</span>
+        </div>
+      </div>
+
+      <div class="rail-actions">
+        <button id="tuneBtn" class="rail-btn" type="button" aria-label="Audio settings and diagnostics" title="Audio Settings & Diagnostics">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+            <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+            <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+            <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+          </svg>
+          <span class="rail-btn-label">Audio Settings</span>
+        </button>
+
+        <button id="themeBtn" class="rail-btn" type="button" aria-label="Toggle theme" title="Toggle Light or Dark theme">
+          <svg id="themeIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+          <span class="rail-btn-label" id="themeBtnLabel">Light Mode</span>
+        </button>
+
+        <p class="rail-note">Zero-install Tailnet receiver with background lock-screen playback.</p>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <section class="action-band" aria-label="Audio source and playback">
+        <div class="source-block">
+          <h1 class="source-title" id="deviceLabel">Connecting to PC...</h1>
+          <div class="source-meta-row">
+            <div class="live-pill" id="livePill">
+              <span class="pulse-dot" id="statusDot"></span>
+              <span id="statusText">Ready to listen</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="action-controls">
+          <button id="playBtn" class="play-btn" type="button">
+            <span class="play-icon" id="playIcon">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M7 5v14l12-7-12-7z"/></svg>
+            </span>
+            <span id="playText">Listen</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="signal-band" aria-label="Live acoustic timeline">
+        <div class="signal-specs" aria-label="Active audio format">
+          <span class="spec-item"><span class="spec-k">Format</span> <strong id="specFormat">48 kHz · Stereo</strong></span>
+          <span class="spec-item"><span class="spec-k">Codec</span> <strong id="specCodec">Opus</strong></span>
+          <span class="spec-item"><span class="spec-k">Buffer</span> <strong id="specBuffer">50 ms</strong></span>
+          <span class="spec-item"><span class="spec-k">Frame</span> <strong id="specFrame">10 ms</strong></span>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="waveCanvas" width="760" height="164" aria-label="Live 4-second acoustic timeline and stereo peak meters"></canvas>
+        </div>
+      </section>
+
+      <section class="controls-band" aria-label="Volume and listening profiles">
+        <div class="volume-cell">
+          <div class="cell-head">
+            <h2 class="cell-title">Volume</h2>
+            <span class="vol-val" id="volumeVal">100%</span>
+          </div>
+          <div class="volume-row">
+            <button type="button" id="muteBtn" class="mute-btn" aria-label="Mute">
+              <svg id="muteIcon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+              </svg>
+            </button>
+            <input id="volumeSlider" class="fader-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Volume" />
+          </div>
+        </div>
+
+        <div class="profile-cell">
+          <div class="cell-head">
+            <h2 class="cell-title">Listening Profile</h2>
+          </div>
+          <nav class="profile-tabs" id="profileTabs" aria-label="Listening profile">
+            <button type="button" class="profile-btn" data-profile="studio">
+              <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Studio</span>
+              <span class="profile-sub">Lossless</span>
+            </button>
+            <button type="button" class="profile-btn active" data-profile="balanced">
+              <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Balanced</span>
+              <span class="profile-sub">Recommended</span>
+            </button>
+            <button type="button" class="profile-btn" data-profile="saver">
+              <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Saver</span>
+              <span class="profile-sub">Low bandwidth</span>
+            </button>
+          </nav>
+        </div>
+      </section>
+
+      <p class="hint hidden" id="httpHint">
+        Plain HTTP mode — enable Tailscale HTTPS on your PC for AudioWorklet and Opus.
+      </p>
+    </main>
+  </div>
+
+  <!-- Audio Settings Drawer -->
+  <div id="sheetBackdrop" class="sheet-backdrop hidden" aria-hidden="true"></div>
+  <aside id="settingsSheet" class="sheet hidden" role="dialog" aria-modal="true" aria-label="Audio Settings and Diagnostics">
+    <div class="sheet-handle"></div>
+    <div class="sheet-header">
+      <div>
+        <h2>Audio Settings</h2>
+        <p class="sheet-sub">Codec, channel mix, and jitter buffer</p>
+      </div>
+      <button id="closeSheetBtn" class="done-btn" type="button">Done</button>
+    </div>
+
+    <div class="sheet-body">
+      <div class="sheet-group">
+        <label>Codec</label>
+        <div class="seg seg-3" id="codecSeg">
+          <button type="button" class="seg-btn" data-codec="opus">Opus</button>
+          <button type="button" class="seg-btn active" data-codec="pcm16">PCM16</button>
+          <button type="button" class="seg-btn" data-codec="adpcm">ADPCM</button>
+        </div>
+      </div>
+
+      <div class="sheet-group">
+        <label>Channels</label>
+        <div class="seg" id="chanSeg">
+          <button type="button" class="seg-btn active" data-channels="2">Stereo</button>
+          <button type="button" class="seg-btn" data-channels="1">Mono</button>
+        </div>
+      </div>
+
+      <div class="sheet-group">
+        <div class="sheet-row-head">
+          <label for="latencySlider">Target Jitter Buffer</label>
+          <span class="mono-pill" id="latencyVal">50 ms</span>
+        </div>
+        <input id="latencySlider" class="fader-slider" type="range" min="20" max="250" step="5" value="50" />
+        <div class="preset-row">
+          <button type="button" class="chip" data-latency="25">25 ms</button>
+          <button type="button" class="chip active" data-latency="50">50 ms</button>
+          <button type="button" class="chip" data-latency="120">120 ms</button>
+        </div>
+      </div>
+
+      <div class="sheet-note">
+        Background &amp; lock-screen playback stays active via MediaSession and AudioWorklet when supported by your browser.
+      </div>
+    </div>
+  </aside>
+
+  <audio id="bgAudio" playsinline preload="none"></audio>
+  <audio id="keepaliveAudio" loop playsinline preload="none"></audio>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+/target
+/screenshots/*
+!/screenshots/pc_broadcast.png
+!/screenshots/web_mobile.png
+**/tests/snapshots/**/*.diff.png
+**/tests/snapshots/**/*.new.png
+
+# TLS certificates and private keys (e.g. Tailscale certs)
+*.key
+*.crt
+*.pem
+
+# Local agent / tool state
+.agents/
+.codex/
+.gemini/
+.impeccable/
+
+# Logs & OS clutter
+*.log
+.DS_Store
+Thumbs.db

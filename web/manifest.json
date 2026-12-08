@@ -1,0 +1,16 @@
+{
+  "name": "Pulsyx",
+  "short_name": "Pulsyx",
+  "description": "Low-latency Windows system audio over Tailscale",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0E0E0D",
+  "theme_color": "#141413",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='8' fill='%23141413'/%3E%3Crect x='15' y='24' width='5' height='16' rx='1' fill='%23c9331a'/%3E%3Crect x='25' y='15' width='5' height='34' rx='1' fill='%23f4f2ec'/%3E%3Crect x='35' y='19' width='5' height='26' rx='1' fill='%23c9331a'/%3E%3Crect x='45' y='24' width='5' height='16' rx='1' fill='%23f4f2ec'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

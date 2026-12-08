@@ -1,0 +1,29 @@
+[package]
+name = "pulsyx"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency Windows system audio streaming over Tailscale to any web browser"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow", "default_fonts", "x11", "clipboard", "links"] }
+futures-util = "0.3"
+local-ip-address = "0.6"
+qrcode = "0.14"
+rusty-opus = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.28"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["snapshot", "wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio-tungstenite = "0.26"
