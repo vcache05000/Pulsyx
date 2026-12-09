@@ -15,10 +15,11 @@ use tracing::{error, info};
 
 use crate::audio::{self, AudioLevels, AudioTelemetry, CaptureConfig};
 use crate::config::Cli;
-use crate::network::{self, TailscaleInfo};
+use crate::network::{self, IphoneUsbInfo, LanInfo, TailscaleInfo};
 use crate::server::{
     self, AppState, ClientDiagnostics, ClientStatsStore, ClientTelemetry, ServerLogFn, VolumeState,
 };
+use crate::tls::{self, LocalTlsBundle};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,6 +110,15 @@ pub struct StreamSnapshot {
     pub urls: Vec<String>,
     pub primary_url: Option<String>,
     pub tailscale: TailscaleInfo,
+    pub usb: IphoneUsbInfo,
+    pub usb_mode: bool,
+    pub usb_configuring: bool,
+    pub lan: LanInfo,
+    pub lan_mode: bool,
+    pub lan_https_enabled: bool,
+    pub lan_https_url: Option<String>,
+    pub lan_setup_url: Option<String>,
+    pub lan_configuring: bool,
     pub https_serve_enabled: bool,
     pub https_busy: bool,
     pub https_enabling: bool,
@@ -139,6 +149,10 @@ struct ActiveSession {
     started_at: Instant,
     local_addr: SocketAddr,
     urls: Vec<String>,
+    usb_mode: bool,
+    lan_mode: bool,
+    lan_https_url: Option<String>,
+    lan_setup_url: Option<String>,
     fell_back_to_localhost: bool,
 }
 
@@ -146,6 +160,10 @@ pub struct StreamController {
     runtime: Runtime,
     active: Arc<Mutex<Option<ActiveSession>>>,
     tailscale: Arc<RwLock<TailscaleInfo>>,
+    usb: Arc<RwLock<IphoneUsbInfo>>,
+    usb_configuring: Arc<AtomicBool>,
+    lan: Arc<RwLock<LanInfo>>,
+    lan_configuring: Arc<AtomicBool>,
     https_serve_enabled: Arc<AtomicBool>,
     https_busy: Arc<AtomicBool>,
     https_enabling: Arc<AtomicBool>,
@@ -159,9 +177,21 @@ pub struct StreamController {
 impl StreamController {
     pub fn new() -> Result<Self> {
         let controller = Self::new_without_discovery()?;
-        let ts = controller.runtime.block_on(network::discover_tailscale());
+        let (ts, usb, lan) = controller.runtime.block_on(async {
+            tokio::join!(
+                network::discover_tailscale(),
+                network::discover_iphone_usb(),
+                network::discover_lan(8765),
+            )
+        });
         if let Ok(mut guard) = controller.tailscale.write() {
             *guard = ts.clone();
+        }
+        if let Ok(mut guard) = controller.usb.write() {
+            *guard = usb.clone();
+        }
+        if let Ok(mut guard) = controller.lan.write() {
+            *guard = lan.clone();
         }
         if let Some(v4) = ts.ipv4 {
             controller.push_log(format!("Tailscale detected: {v4}"));
@@ -170,6 +200,15 @@ impl StreamController {
                 LogLevel::Warn,
                 "Tailscale interface not detected (localhost fallback)",
             );
+        }
+        if let Some(usb_ip) = usb.ipv4 {
+            controller.push_log(format!("iPhone USB detected: {usb_ip}"));
+        }
+        if let Some(lan_ip) = lan.ipv4 {
+            controller.push_log(format!(
+                "Local LAN detected: {lan_ip} ({})",
+                lan.adapter_alias.as_deref().unwrap_or("LAN")
+            ));
         }
         Ok(controller)
     }
@@ -190,6 +229,10 @@ impl StreamController {
             runtime,
             active: Arc::new(Mutex::new(None)),
             tailscale: Arc::new(RwLock::new(TailscaleInfo::default())),
+            usb: Arc::new(RwLock::new(IphoneUsbInfo::default())),
+            usb_configuring: Arc::new(AtomicBool::new(false)),
+            lan: Arc::new(RwLock::new(LanInfo::default())),
+            lan_configuring: Arc::new(AtomicBool::new(false)),
             https_serve_enabled: Arc::new(AtomicBool::new(false)),
             https_busy: Arc::new(AtomicBool::new(false)),
             https_enabling: Arc::new(AtomicBool::new(false)),
@@ -232,14 +275,33 @@ impl StreamController {
     }
 
     pub fn refresh_tailscale(&mut self) {
-        let ts = self.runtime.block_on(network::discover_tailscale());
+        let port = self.active_settings().map(|s| s.port).unwrap_or(8765);
+        let (ts, usb, lan) = self.runtime.block_on(async {
+            tokio::join!(
+                network::discover_tailscale(),
+                network::discover_iphone_usb(),
+                network::discover_lan(port),
+            )
+        });
         if let Ok(mut guard) = self.tailscale.write() {
             *guard = ts.clone();
+        }
+        if let Ok(mut guard) = self.usb.write() {
+            *guard = usb.clone();
+        }
+        if let Ok(mut guard) = self.lan.write() {
+            *guard = lan.clone();
         }
         if let Some(v4) = ts.ipv4 {
             self.push_log(format!("Refreshed Tailscale: {v4}"));
         } else {
             self.push_log_with_level(LogLevel::Warn, "Tailscale refresh: not detected");
+        }
+        if let Some(usb_ip) = usb.ipv4 {
+            self.push_log(format!("Refreshed iPhone USB: {usb_ip}"));
+        }
+        if let Some(lan_ip) = lan.ipv4 {
+            self.push_log(format!("Refreshed Local LAN: {lan_ip}"));
         }
     }
 
@@ -249,11 +311,24 @@ impl StreamController {
         }
         let flag = self.refreshing_tailscale.clone();
         let ts_lock = self.tailscale.clone();
+        let usb_lock = self.usb.clone();
+        let lan_lock = self.lan.clone();
         let logs = self.logs.clone();
+        let port = self.active_settings().map(|s| s.port).unwrap_or(8765);
         self.runtime.spawn(async move {
-            let ts = network::discover_tailscale().await;
+            let (ts, usb, lan) = tokio::join!(
+                network::discover_tailscale(),
+                network::discover_iphone_usb(),
+                network::discover_lan(port),
+            );
             if let Ok(mut guard) = ts_lock.write() {
                 *guard = ts.clone();
+            }
+            if let Ok(mut guard) = usb_lock.write() {
+                *guard = usb.clone();
+            }
+            if let Ok(mut guard) = lan_lock.write() {
+                *guard = lan.clone();
             }
             if let Some(v4) = ts.ipv4 {
                 push_log_entry(&logs, LogLevel::Info, format!("Tailscale detected: {v4}"));
@@ -264,7 +339,203 @@ impl StreamController {
                     "Tailscale interface not detected (localhost fallback)",
                 );
             }
+            if let Some(usb_ip) = usb.ipv4 {
+                push_log_entry(
+                    &logs,
+                    LogLevel::Info,
+                    if usb.is_internet_protected() {
+                        format!("iPhone USB detected: {usb_ip} (local-only)")
+                    } else {
+                        format!("iPhone USB detected: {usb_ip} (internet gateway active)")
+                    },
+                );
+            }
+            if let Some(lan_ip) = lan.ipv4 {
+                push_log_entry(
+                    &logs,
+                    LogLevel::Info,
+                    format!(
+                        "Local LAN detected: {lan_ip} ({})",
+                        lan.adapter_alias.as_deref().unwrap_or("LAN")
+                    ),
+                );
+            }
             flag.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Configures Windows Firewall rules (Private LocalSubnet) for Local Wi-Fi TCP + WebRTC UDP.
+    pub fn request_allow_wifi_firewall(&self, port: u16) {
+        if self.lan_configuring.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.clear_error();
+        let lan_configuring = self.lan_configuring.clone();
+        let lan_lock = self.lan.clone();
+        let last_err = self.last_error.clone();
+        let logs = self.logs.clone();
+
+        self.runtime.spawn(async move {
+            push_log_entry(
+                &logs,
+                LogLevel::Info,
+                format!(
+                    "Adding Windows Private Firewall rule for Local Wi-Fi (TCP {port}/{} + UDP)...",
+                    network::https_port_for(port)
+                ),
+            );
+            match network::allow_wifi_firewall(port).await {
+                Ok(()) => {
+                    let lan = network::discover_lan(port).await;
+                    if let Ok(mut guard) = lan_lock.write() {
+                        *guard = lan;
+                    }
+                    push_log_entry(
+                        &logs,
+                        LogLevel::Info,
+                        "Windows Private Firewall rule added for Local Wi-Fi",
+                    );
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    push_log_entry(
+                        &logs,
+                        LogLevel::Warn,
+                        format!("Firewall setup failed: {msg}"),
+                    );
+                    if let Ok(mut g) = last_err.lock() {
+                        *g = Some(msg);
+                    }
+                }
+            }
+            lan_configuring.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Configures Windows' Apple USB Ethernet adapter so PC internet never routes through iPhone cellular.
+    /// When `auto_start` is true and isolation succeeds, starts/restarts the stream with `settings`.
+    pub fn request_block_usb_internet(&self, settings: StreamSettings, auto_start: bool) {
+        if self.usb_configuring.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.clear_error();
+        let usb_configuring = self.usb_configuring.clone();
+        let transitioning = self.transitioning.clone();
+        let active = self.active.clone();
+        let ts_lock = self.tailscale.clone();
+        let usb_lock = self.usb.clone();
+        let lan_lock = self.lan.clone();
+        let https_enabled = self.https_serve_enabled.clone();
+        let https_busy = self.https_busy.clone();
+        let https_enabling = self.https_enabling.clone();
+        let volume_tx = self.volume_tx.clone();
+        let last_err = self.last_error.clone();
+        let logs = self.logs.clone();
+
+        self.runtime.spawn(async move {
+            let preferred_ip = usb_lock.read().ok().and_then(|g| g.ipv4);
+            push_log_entry(
+                &logs,
+                LogLevel::Info,
+                "Blocking internet routing on iPhone USB adapter (requesting Windows admin)...",
+            );
+            match network::block_iphone_usb_internet(settings.port, preferred_ip).await {
+                Ok(()) => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let usb = network::discover_iphone_usb().await;
+                    if let Ok(mut guard) = usb_lock.write() {
+                        *guard = usb.clone();
+                    }
+                    if usb.is_internet_protected() {
+                        push_log_entry(
+                            &logs,
+                            LogLevel::Info,
+                            format!(
+                                "iPhone USB isolated to local-only ({}); PC internet stays on Wi-Fi/Ethernet",
+                                usb.ipv4
+                                    .map(|ip| ip.to_string())
+                                    .unwrap_or_else(|| "172.20.10.x".to_string())
+                            ),
+                        );
+                        if auto_start && !transitioning.swap(true, Ordering::SeqCst) {
+                            if let Err(err) = start_session_async(
+                                settings,
+                                active,
+                                ts_lock,
+                                usb_lock,
+                                lan_lock,
+                                https_enabled,
+                                https_busy,
+                                https_enabling,
+                                volume_tx,
+                                last_err.clone(),
+                                logs.clone(),
+                            )
+                            .await
+                            {
+                                let msg = format!("{err:#}");
+                                push_log_entry(&logs, LogLevel::Error, format!("Error: {msg}"));
+                                if let Ok(mut g) = last_err.lock() {
+                                    *g = Some(msg);
+                                }
+                            }
+                            transitioning.store(false, Ordering::SeqCst);
+                        }
+                    } else {
+                        let msg = "iPhone USB adapter still shows an active default gateway. Click Refresh or retry Block USB Internet.".to_string();
+                        push_log_entry(&logs, LogLevel::Warn, msg.clone());
+                        if let Ok(mut g) = last_err.lock() {
+                            *g = Some(msg);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    push_log_entry(&logs, LogLevel::Warn, format!("USB setup failed: {msg}"));
+                    if let Ok(mut g) = last_err.lock() {
+                        *g = Some(msg);
+                    }
+                }
+            }
+            usb_configuring.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Restores DHCP, automatic metric, and IPv6 on Windows' Apple USB Ethernet adapter.
+    pub fn request_reset_usb_adapter(&self) {
+        if self.usb_configuring.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.clear_error();
+        let usb_configuring = self.usb_configuring.clone();
+        let usb_lock = self.usb.clone();
+        let last_err = self.last_error.clone();
+        let logs = self.logs.clone();
+
+        self.runtime.spawn(async move {
+            push_log_entry(
+                &logs,
+                LogLevel::Info,
+                "Restoring DHCP on iPhone USB adapter (requesting Windows admin)...",
+            );
+            match network::reset_iphone_usb_adapter().await {
+                Ok(()) => {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let usb = network::discover_iphone_usb().await;
+                    if let Ok(mut guard) = usb_lock.write() {
+                        *guard = usb;
+                    }
+                    push_log_entry(&logs, LogLevel::Info, "iPhone USB adapter restored to DHCP");
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    push_log_entry(&logs, LogLevel::Warn, format!("USB reset failed: {msg}"));
+                    if let Ok(mut g) = last_err.lock() {
+                        *g = Some(msg);
+                    }
+                }
+            }
+            usb_configuring.store(false, Ordering::SeqCst);
         });
     }
 
@@ -297,6 +568,8 @@ impl StreamController {
     pub fn start(&mut self, settings: StreamSettings) -> Result<()> {
         let active = self.active.clone();
         let ts_lock = self.tailscale.clone();
+        let usb_lock = self.usb.clone();
+        let lan_lock = self.lan.clone();
         let https_enabled = self.https_serve_enabled.clone();
         let https_busy = self.https_busy.clone();
         let https_enabling = self.https_enabling.clone();
@@ -309,6 +582,8 @@ impl StreamController {
             settings,
             active,
             ts_lock,
+            usb_lock,
+            lan_lock,
             https_enabled,
             https_busy,
             https_enabling,
@@ -326,6 +601,8 @@ impl StreamController {
         let transitioning = self.transitioning.clone();
         let active = self.active.clone();
         let ts_lock = self.tailscale.clone();
+        let usb_lock = self.usb.clone();
+        let lan_lock = self.lan.clone();
         let https_enabled = self.https_serve_enabled.clone();
         let https_busy = self.https_busy.clone();
         let https_enabling = self.https_enabling.clone();
@@ -338,6 +615,8 @@ impl StreamController {
                 settings,
                 active,
                 ts_lock,
+                usb_lock,
+                lan_lock,
                 https_enabled,
                 https_busy,
                 https_enabling,
@@ -433,12 +712,16 @@ impl StreamController {
         let https_enabling = self.https_enabling.load(Ordering::Relaxed);
         let refreshing_tailscale = self.refreshing_tailscale.load(Ordering::Relaxed);
         let transitioning = self.transitioning.load(Ordering::Relaxed);
+        let usb_configuring = self.usb_configuring.load(Ordering::Relaxed);
+        let lan_configuring = self.lan_configuring.load(Ordering::Relaxed);
         let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
         let tailscale = self
             .tailscale
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let usb = self.usb.read().map(|g| g.clone()).unwrap_or_default();
+        let lan = self.lan.read().map(|g| g.clone()).unwrap_or_default();
 
         if let Ok(guard) = self.active.lock() {
             if let Some(session) = guard.as_ref() {
@@ -449,7 +732,12 @@ impl StreamController {
                     .unwrap_or_else(|_| "Audio Device".to_string());
 
                 let mut urls = session.urls.clone();
-                let primary_url = if https_serve_enabled {
+                let primary_url = if session.lan_mode {
+                    session
+                        .lan_https_url
+                        .clone()
+                        .or_else(|| urls.first().cloned())
+                } else if https_serve_enabled && !session.usb_mode {
                     if let Some(dns) = &tailscale.dns_name {
                         let https = format!("https://{dns}");
                         if !urls.contains(&https) {
@@ -469,7 +757,16 @@ impl StreamController {
                     urls,
                     primary_url,
                     tailscale,
-                    https_serve_enabled,
+                    usb,
+                    usb_mode: session.usb_mode,
+                    usb_configuring,
+                    lan,
+                    lan_mode: session.lan_mode,
+                    lan_https_enabled: session.lan_https_url.is_some(),
+                    lan_https_url: session.lan_https_url.clone(),
+                    lan_setup_url: session.lan_setup_url.clone(),
+                    lan_configuring,
+                    https_serve_enabled: https_serve_enabled && !session.usb_mode && !session.lan_mode,
                     https_busy,
                     https_enabling,
                     refreshing_tailscale,
@@ -495,6 +792,15 @@ impl StreamController {
             urls: Vec::new(),
             primary_url: None,
             tailscale,
+            usb,
+            usb_mode: false,
+            usb_configuring,
+            lan,
+            lan_mode: false,
+            lan_https_enabled: false,
+            lan_https_url: None,
+            lan_setup_url: None,
+            lan_configuring,
             https_serve_enabled: false,
             https_busy,
             https_enabling,
@@ -520,6 +826,8 @@ async fn start_session_async(
     settings: StreamSettings,
     active: Arc<Mutex<Option<ActiveSession>>>,
     ts_lock: Arc<RwLock<TailscaleInfo>>,
+    usb_lock: Arc<RwLock<IphoneUsbInfo>>,
+    lan_lock: Arc<RwLock<LanInfo>>,
     https_enabled: Arc<AtomicBool>,
     https_busy: Arc<AtomicBool>,
     https_enabling: Arc<AtomicBool>,
@@ -529,20 +837,95 @@ async fn start_session_async(
 ) -> Result<()> {
     stop_session_async(active.clone(), https_enabled.clone(), logs.clone()).await;
 
-    let ts = network::discover_tailscale().await;
+    let (ts, usb, lan) = tokio::join!(
+        network::discover_tailscale(),
+        network::discover_iphone_usb(),
+        network::discover_lan(settings.port),
+    );
     if let Ok(mut guard) = ts_lock.write() {
         *guard = ts.clone();
     }
+    if let Ok(mut guard) = usb_lock.write() {
+        *guard = usb.clone();
+    }
+    if let Ok(mut guard) = lan_lock.write() {
+        *guard = lan.clone();
+    }
+
+    let bind_lower = settings.bind.trim().to_ascii_lowercase();
+    let usb_mode = matches!(bind_lower.as_str(), "usb" | "iphone-usb");
+    let lan_mode = matches!(bind_lower.as_str(), "wifi" | "lan" | "local");
+    if usb_mode && usb.is_connected() && !usb.is_internet_protected() {
+        anyhow::bail!(
+            "iPhone USB adapter still has an internet gateway. Click 'Block USB Internet' first so PC traffic stays on Wi-Fi or Ethernet."
+        );
+    }
 
     let (bind_addr, urls, fell_back_to_localhost) =
-        network::resolve_bind_addr(&settings.bind, settings.port, &ts)?;
+        network::resolve_bind_addr(&settings.bind, settings.port, &ts, &usb, &lan)?;
 
     let listener = TcpListener::bind(bind_addr)
         .await
         .with_context(|| format!("failed to bind HTTP/WS server on {bind_addr}"))?;
     let local_addr = listener.local_addr()?;
 
-    let loopback_listener = if !local_addr.ip().is_loopback()
+    let mut lan_https_listener: Option<TcpListener> = None;
+    let mut lan_https_url: Option<String> = None;
+    let mut lan_tls_bundle: Option<Arc<LocalTlsBundle>> = None;
+    let lan_setup_url = if lan_mode && !fell_back_to_localhost {
+        Some(format!(
+            "http://{}:{}/https-setup",
+            local_addr.ip(),
+            local_addr.port()
+        ))
+    } else {
+        None
+    };
+
+    if lan_mode && !fell_back_to_localhost && settings.prefer_https {
+        let mut san_ips: Vec<IpAddr> = lan.all_ipv4s.iter().copied().map(IpAddr::V4).collect();
+        if !san_ips.contains(&local_addr.ip()) {
+            san_ips.insert(0, local_addr.ip());
+        }
+        match tls::load_or_create_local_tls(&san_ips) {
+            Ok(bundle) => {
+                let tls_port = network::https_port_for(local_addr.port());
+                let tls_bind = SocketAddr::new(local_addr.ip(), tls_port);
+                match TcpListener::bind(tls_bind).await {
+                    Ok(tl) => {
+                        let actual_tls_addr = tl.local_addr().unwrap_or(tls_bind);
+                        lan_https_url = Some(format!(
+                            "https://{}:{}",
+                            actual_tls_addr.ip(),
+                            actual_tls_addr.port()
+                        ));
+                        lan_https_listener = Some(tl);
+                        lan_tls_bundle = Some(Arc::new(bundle));
+                    }
+                    Err(err) => {
+                        push_log_entry(
+                            &logs,
+                            LogLevel::Warn,
+                            format!(
+                                "Local Wi-Fi HTTPS port {tls_bind} unavailable ({err}); serving HTTP only"
+                            ),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                push_log_entry(
+                    &logs,
+                    LogLevel::Warn,
+                    format!("Local Wi-Fi TLS setup skipped ({err:#}); serving HTTP only"),
+                );
+            }
+        }
+    }
+
+    let loopback_listener = if !usb_mode
+        && !lan_mode
+        && !local_addr.ip().is_loopback()
         && !local_addr.ip().is_unspecified()
         && local_addr.port() != 0
     {
@@ -552,11 +935,20 @@ async fn start_session_async(
         None
     };
 
-    let tailscale_url = ts
-        .dns_name
-        .as_ref()
-        .map(|d| format!("https://{d}"))
-        .or_else(|| ts.ipv4.map(|ip| format!("http://{ip}:{}", local_addr.port())));
+    let tailscale_url = if usb_mode || lan_mode {
+        None
+    } else {
+        ts.dns_name
+            .as_ref()
+            .map(|d| format!("https://{d}"))
+            .or_else(|| ts.ipv4.map(|ip| format!("http://{ip}:{}", local_addr.port())))
+    };
+
+    let preferred_ip = if !local_addr.ip().is_unspecified() && !local_addr.ip().is_loopback() {
+        Some(local_addr.ip())
+    } else {
+        None
+    };
 
     let clients = Arc::new(AtomicUsize::new(0));
     let device_name = Arc::new(RwLock::new("Initializing audio...".to_string()));
@@ -601,6 +993,12 @@ async fn start_session_async(
         start_time: Instant::now(),
         tailscale_url,
         udp_port: local_addr.port(),
+        preferred_ip,
+        allow_webrtc: !usb_mode,
+        usb_mode,
+        lan_mode,
+        local_https_url: lan_https_url.clone(),
+        local_tls: lan_tls_bundle.clone(),
         volume_tx,
         client_stats: client_stats.clone(),
         log_sink: Some(log_sink),
@@ -613,16 +1011,64 @@ async fn start_session_async(
         shutdown_rx.clone(),
         logs.clone(),
     ));
+    if let (Some(tls_listener), Some(bundle)) = (lan_https_listener, &lan_tls_bundle) {
+        server_tasks.push(spawn_tls_server_task_on_current(
+            tls_listener,
+            bundle.server_config.clone(),
+            state.clone(),
+            shutdown_rx.clone(),
+            logs.clone(),
+        ));
+    }
     if let Some(lo_listener) = loopback_listener {
         server_tasks.push(spawn_server_task_on_current(
             lo_listener,
             state,
-            shutdown_rx,
+            shutdown_rx.clone(),
             logs.clone(),
         ));
     }
+    if usb_mode {
+        let mut watch_sd = shutdown_rx;
+        let watch_usb = usb_lock.clone();
+        let watch_logs = logs.clone();
+        server_tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.tick().await;
+            let mut warned_hijack = false;
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let (hijack, inet_ip) = network::probe_usb_internet_hijack();
+                        if let Ok(mut guard) = watch_usb.write() {
+                            guard.ipv4_hijacking_internet = hijack;
+                            guard.internet_ipv4 = inet_ip;
+                            if hijack {
+                                guard.has_default_gateway = true;
+                            }
+                        }
+                        if hijack && !warned_hijack {
+                            warned_hijack = true;
+                            push_log_entry(
+                                &watch_logs,
+                                LogLevel::Warn,
+                                "Warning: Windows routed IPv4 internet via iPhone USB — click 'Block USB Internet'",
+                            );
+                        } else if !hijack {
+                            warned_hijack = false;
+                        }
+                    }
+                    changed = watch_sd.changed() => {
+                        if changed.is_err() || *watch_sd.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+    }
 
-    let resolved_urls: Vec<String> = urls
+    let mut resolved_urls: Vec<String> = urls
         .into_iter()
         .map(|u| {
             if settings.port == 0 {
@@ -632,6 +1078,11 @@ async fn start_session_async(
             }
         })
         .collect();
+    if let Some(https_u) = &lan_https_url {
+        if !resolved_urls.contains(https_u) {
+            resolved_urls.insert(0, https_u.clone());
+        }
+    }
 
     info!(%local_addr, sample_rate = settings.sample_rate, frame_ms = settings.frame_ms, "stream started");
     push_log_entry(
@@ -642,8 +1093,19 @@ async fn start_session_async(
             settings.sample_rate, settings.frame_ms
         ),
     );
+    if let Some(https_u) = &lan_https_url {
+        push_log_entry(
+            &logs,
+            LogLevel::Info,
+            format!("Local Wi-Fi HTTPS active on {https_u}"),
+        );
+    }
 
-    let auto_https = settings.prefer_https && ts.dns_name.is_some() && local_addr.port() != 0;
+    let auto_https = !usb_mode
+        && !lan_mode
+        && settings.prefer_https
+        && ts.dns_name.is_some()
+        && local_addr.port() != 0;
     let port = local_addr.port();
 
     if let Ok(mut guard) = active.lock() {
@@ -659,6 +1121,10 @@ async fn start_session_async(
             started_at: Instant::now(),
             local_addr,
             urls: resolved_urls,
+            usb_mode,
+            lan_mode,
+            lan_https_url,
+            lan_setup_url,
             fell_back_to_localhost,
         });
     }
@@ -719,6 +1185,28 @@ fn spawn_server_task_on_current(
         if let Err(err) = server::serve(listener, state, shutdown_fut).await {
             error!(?err, "HTTP/WS server exited with error");
             push_log_entry(&logs, LogLevel::Error, format!("Server error: {err}"));
+        }
+    })
+}
+
+fn spawn_tls_server_task_on_current(
+    listener: TcpListener,
+    tls_config: Arc<rustls::ServerConfig>,
+    state: AppState,
+    mut sig_rx: watch::Receiver<bool>,
+    logs: Arc<Mutex<VecDeque<LogEntry>>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let shutdown_fut = async move {
+            while !*sig_rx.borrow() {
+                if sig_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        if let Err(err) = server::serve_tls(listener, tls_config, state, shutdown_fut).await {
+            error!(?err, "HTTPS/WSS server exited with error");
+            push_log_entry(&logs, LogLevel::Error, format!("HTTPS server error: {err}"));
         }
     })
 }

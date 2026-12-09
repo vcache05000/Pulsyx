@@ -138,6 +138,8 @@ pub enum GuiTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BindMode {
     TailscaleAuto,
+    IphoneUsb,
+    LocalWifi,
     AllInterfaces,
     Localhost,
     Custom,
@@ -147,6 +149,8 @@ impl BindMode {
     fn from_str(s: &str) -> (Self, String) {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" | "tailscale" => (Self::TailscaleAuto, String::new()),
+            "usb" | "iphone-usb" => (Self::IphoneUsb, String::new()),
+            "wifi" | "lan" | "local" => (Self::LocalWifi, String::new()),
             "all" | "0.0.0.0" => (Self::AllInterfaces, String::new()),
             "localhost" | "127.0.0.1" => (Self::Localhost, String::new()),
             _ => (Self::Custom, s.trim().to_string()),
@@ -156,6 +160,8 @@ impl BindMode {
     fn label(self) -> &'static str {
         match self {
             Self::TailscaleAuto => "Tailscale Only (Auto)",
+            Self::IphoneUsb => "iPhone USB (Wired · TCP)",
+            Self::LocalWifi => "Local Wi-Fi / LAN (HTTP + HTTPS)",
             Self::AllInterfaces => "All Interfaces (LAN + Tailscale)",
             Self::Localhost => "Localhost Only (127.0.0.1)",
             Self::Custom => "Custom IP Address",
@@ -165,9 +171,86 @@ impl BindMode {
     fn to_bind_string(self, custom_ip: &str) -> String {
         match self {
             Self::TailscaleAuto => "auto".to_string(),
+            Self::IphoneUsb => "usb".to_string(),
+            Self::LocalWifi => "wifi".to_string(),
             Self::AllInterfaces => "all".to_string(),
             Self::Localhost => "localhost".to_string(),
             Self::Custom => custom_ip.trim().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiScale {
+    #[default]
+    Auto,
+    Scale100,
+    Scale115,
+    Scale125,
+    Scale140,
+}
+
+impl UiScale {
+    pub fn resolve(self, native_ppp: f32, monitor_phys_px: Option<egui::Vec2>) -> f32 {
+        match self {
+            Self::Scale100 => 1.0,
+            Self::Scale115 => 1.15,
+            Self::Scale125 => 1.25,
+            Self::Scale140 => 1.40,
+            Self::Auto => {
+                // Only boost automatically when Windows/OS scaling is 100% on a high-res display.
+                // Never double-scale if the OS already applies 125%/150%/200% scaling.
+                if native_ppp <= 1.05 {
+                    if let Some(phys) = monitor_phys_px {
+                        if phys.y >= 1900.0 {
+                            return 1.40;
+                        }
+                        if phys.y >= 1350.0 {
+                            return 1.25;
+                        }
+                    }
+                }
+                1.0
+            }
+        }
+    }
+
+    fn step_up(self, current_effective: f32) -> Self {
+        let base = if self == Self::Auto {
+            Self::nearest_fixed(current_effective)
+        } else {
+            self
+        };
+        match base {
+            Self::Scale100 => Self::Scale115,
+            Self::Scale115 => Self::Scale125,
+            Self::Scale125 | Self::Scale140 | Self::Auto => Self::Scale140,
+        }
+    }
+
+    fn step_down(self, current_effective: f32) -> Self {
+        let base = if self == Self::Auto {
+            Self::nearest_fixed(current_effective)
+        } else {
+            self
+        };
+        match base {
+            Self::Scale140 => Self::Scale125,
+            Self::Scale125 => Self::Scale115,
+            Self::Scale115 | Self::Scale100 | Self::Auto => Self::Scale100,
+        }
+    }
+
+    fn nearest_fixed(zoom: f32) -> Self {
+        if zoom >= 1.33 {
+            Self::Scale140
+        } else if zoom >= 1.20 {
+            Self::Scale125
+        } else if zoom >= 1.08 {
+            Self::Scale115
+        } else {
+            Self::Scale100
         }
     }
 }
@@ -178,7 +261,7 @@ pub fn run_gui(cli: Cli) -> Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Pulsyx — Tailscale System Audio")
+            .with_title("Pulsyx — Windows System Audio")
             .with_inner_size([780.0, 500.0])
             .with_min_inner_size([700.0, 460.0])
             .with_icon(icon),
@@ -189,11 +272,55 @@ pub fn run_gui(cli: Cli) -> Result<()> {
         "Pulsyx",
         native_options,
         Box::new(move |cc| {
-            apply_hero_theme(&cc.egui_ctx, HeroTheme::dark());
-            Ok(Box::new(PulsyxGuiApp::new(controller, &cli)))
+            install_hero_fonts(&cc.egui_ctx);
+            let app = PulsyxGuiApp::new(controller, &cli);
+            apply_hero_theme(&cc.egui_ctx, app.theme());
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+}
+
+const INTER_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/Inter-Variable.ttf");
+const JETBRAINS_MONO_FONT_BYTES: &[u8] =
+    include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf");
+
+pub fn install_hero_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    let inter_tweak = egui::epaint::text::FontTweak {
+        hinting: Some(true),
+        hinting_target: egui::epaint::text::HintingTarget::default(),
+        subpixel_binning: Some(true),
+        coords: egui::epaint::text::VariationCoords::new([(b"wght", 460.0), (b"opsz", 14.0)]),
+        ..Default::default()
+    };
+    fonts.font_data.insert(
+        "inter".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(INTER_FONT_BYTES).tweak(inter_tweak)),
+    );
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        fam.insert(0, "inter".to_owned());
+    }
+
+    let mono_tweak = egui::epaint::text::FontTweak {
+        hinting: Some(true),
+        hinting_target: egui::epaint::text::HintingTarget::default(),
+        subpixel_binning: Some(true),
+        coords: egui::epaint::text::VariationCoords::new([(b"wght", 460.0)]),
+        ..Default::default()
+    };
+    fonts.font_data.insert(
+        "jetbrains-mono".to_owned(),
+        std::sync::Arc::new(
+            egui::FontData::from_static(JETBRAINS_MONO_FONT_BYTES).tweak(mono_tweak),
+        ),
+    );
+    if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        fam.insert(0, "jetbrains-mono".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
 }
 
 pub fn apply_hero_theme(ctx: &egui::Context, t: HeroTheme) {
@@ -202,6 +329,8 @@ pub fn apply_hero_theme(ctx: &egui::Context, t: HeroTheme) {
     } else {
         egui::Visuals::light()
     };
+    visuals.text_options.font_hinting = true;
+    visuals.text_options.subpixel_binning = true;
     visuals.panel_fill = t.background;
     visuals.window_fill = t.surface;
     visuals.extreme_bg_color = t.background;
@@ -246,10 +375,25 @@ pub fn apply_hero_theme(ctx: &egui::Context, t: HeroTheme) {
         color: egui::Color32::from_black_alpha(if t.is_dark { 96 } else { 28 }),
     };
 
-    visuals.selection.bg_fill = t.accent;
-    visuals.selection.stroke = egui::Stroke::new(1.0, t.accent);
+    visuals.selection.bg_fill = t.accent_soft;
+    visuals.selection.stroke = egui::Stroke::new(1.0, t.fg);
+    ctx.options_mut(|o| {
+        o.zoom_with_keyboard = false;
+    });
     ctx.all_styles_mut(|style| {
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
         style.visuals = visuals.clone();
     });
 }
@@ -308,6 +452,8 @@ fn default_volume_percent() -> u8 {
 #[serde(default)]
 struct PersistedGuiConfig {
     dark_mode: bool,
+    #[serde(default)]
+    ui_scale: UiScale,
     #[serde(default = "default_volume_percent")]
     volume: u8,
     #[serde(default)]
@@ -319,6 +465,7 @@ impl Default for PersistedGuiConfig {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            ui_scale: UiScale::Auto,
             volume: 100,
             muted: false,
             settings: StreamSettings::default(),
@@ -393,11 +540,15 @@ pub struct PulsyxGuiApp {
     draft: StreamSettings,
     active_tab: GuiTab,
     dark_mode: bool,
+    ui_scale: UiScale,
+    applied_zoom: f32,
+    pending_window_size: Option<egui::Vec2>,
     persist_enabled: bool,
     bind_mode: BindMode,
     custom_ip: String,
     port_str: String,
     show_advanced: bool,
+    show_lan_cert_qr: bool,
     selected_url: Option<String>,
     devices: Vec<AudioDeviceInfo>,
     qr_texture: Option<egui::TextureHandle>,
@@ -430,11 +581,15 @@ impl PulsyxGuiApp {
             draft: settings,
             active_tab: tab,
             dark_mode,
+            ui_scale: UiScale::Auto,
+            applied_zoom: 1.0,
+            pending_window_size: None,
             persist_enabled: false,
             bind_mode,
             custom_ip,
             port_str,
             show_advanced: false,
+            show_lan_cert_qr: false,
             selected_url: None,
             devices,
             qr_texture: None,
@@ -474,8 +629,10 @@ impl PulsyxGuiApp {
     fn new(controller: StreamController, cli: &Cli) -> Self {
         let mut draft = StreamSettings::from(cli);
         let mut dark_mode = true;
+        let mut ui_scale = UiScale::Auto;
         if let Some(saved) = load_persisted_config() {
             dark_mode = saved.dark_mode;
+            ui_scale = saved.ui_scale;
             controller.set_volume(saved.volume.min(100), saved.muted);
             let mut merged = saved.settings;
             if cli.bind != "auto" {
@@ -518,11 +675,15 @@ impl PulsyxGuiApp {
             draft,
             active_tab: GuiTab::Broadcast,
             dark_mode,
+            ui_scale,
+            applied_zoom: 1.0,
+            pending_window_size: None,
             persist_enabled: true,
             bind_mode,
             custom_ip,
             port_str,
             show_advanced: false,
+            show_lan_cert_qr: false,
             selected_url: None,
             devices,
             qr_texture: None,
@@ -546,6 +707,7 @@ impl PulsyxGuiApp {
             let vol = self.controller.volume();
             save_persisted_config(&PersistedGuiConfig {
                 dark_mode: self.dark_mode,
+                ui_scale: self.ui_scale,
                 volume: vol.volume,
                 muted: vol.muted,
                 settings: self.draft.clone(),
@@ -576,6 +738,21 @@ impl PulsyxGuiApp {
 
     fn has_validation_errors(&self) -> bool {
         self.validate_port().is_some() || self.validate_custom_ip().is_some()
+    }
+
+    fn usb_needs_block(&self, snap: &StreamSnapshot) -> bool {
+        snap.usb.is_connected() && !snap.usb.is_internet_protected()
+    }
+
+    fn trigger_block_usb_internet(&mut self, auto_start: bool) {
+        if let Err(msg) = self.sync_draft_fields() {
+            self.status_banner = Some((msg, true));
+            return;
+        }
+        self.persist_now();
+        self.status_banner = None;
+        self.controller
+            .request_block_usb_internet(self.draft.clone(), auto_start);
     }
 
     fn theme(&self) -> HeroTheme {
@@ -619,7 +796,7 @@ impl PulsyxGuiApp {
         if self.qr_url == url && self.qr_texture.is_some() {
             return;
         }
-        if let Some((w, h, rgba)) = network::render_qr_rgba(url, 4) {
+        if let Some((w, h, rgba)) = network::render_qr_rgba(url, 8) {
             let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
             let tex = ctx.load_texture("pulsyx-qr", img, egui::TextureOptions::NEAREST);
             self.qr_texture = Some(tex);
@@ -1061,13 +1238,21 @@ impl PulsyxGuiApp {
             self.last_timeline_sample = None;
         }
 
+        if !snap.lan_mode || !snap.lan_https_enabled {
+            self.show_lan_cert_qr = false;
+        }
         let active_url = self
             .selected_url
             .as_ref()
             .filter(|u| snap.urls.contains(u))
             .cloned()
             .or_else(|| snap.primary_url.clone());
-        if let Some(url) = &active_url {
+        let qr_target = if self.show_lan_cert_qr && snap.lan_setup_url.is_some() {
+            snap.lan_setup_url.clone()
+        } else {
+            active_url.clone()
+        };
+        if let Some(url) = &qr_target {
             self.ensure_qr_texture(ui.ctx(), url);
         }
 
@@ -1129,8 +1314,13 @@ impl PulsyxGuiApp {
                                     egui::Color32::WHITE,
                                 )
                             };
+                        let usb_start_blocked = !snap.running
+                            && self.bind_mode == BindMode::IphoneUsb
+                            && self.usb_needs_block(snap);
                         let cta_enabled = !snap.transitioning
-                            && (snap.running || !self.has_validation_errors());
+                            && !snap.usb_configuring
+                            && (snap.running
+                                || (!self.has_validation_errors() && !usb_start_blocked));
                         let (rect, resp) = ui.allocate_exact_size(
                             egui::vec2(152.0, 42.0),
                             if cta_enabled {
@@ -1142,6 +1332,11 @@ impl PulsyxGuiApp {
                         resp.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, cta_enabled, &cta_label)
                         });
+                        if usb_start_blocked {
+                            resp.clone().on_hover_text(
+                                "Click Block USB Internet first so PC traffic stays on Wi-Fi or Ethernet",
+                            );
+                        }
                         let bg = if !cta_enabled {
                             t.surface_secondary
                         } else if resp.hovered() {
@@ -1292,10 +1487,12 @@ impl PulsyxGuiApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
-                    let codec_val = if snap.https_serve_enabled {
-                        "Opus"
-                    } else {
+                    let codec_val = if snap.usb_mode
+                        || (!snap.https_serve_enabled && !snap.lan_https_enabled)
+                    {
                         "PCM16"
+                    } else {
+                        "Opus"
                     };
                     for (k, v) in [
                         ("Format", format!("{} · Stereo", format_sample_rate(sr))),
@@ -1360,28 +1557,45 @@ impl PulsyxGuiApp {
         draw_h_rule(ui, t.border);
 
         // Band 3: Pairing Band (QR + URL/Controls separated by 1px hairline)
+        let show_usb_block_panel = (self.bind_mode == BindMode::IphoneUsb || snap.usb_mode)
+            && self.usb_needs_block(snap);
         egui::Frame::new()
             .fill(t.surface)
             .inner_margin(egui::Margin::ZERO)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if snap.running && snap.fell_back_to_localhost {
+                if show_usb_block_panel {
+                    let active_hijack =
+                        snap.usb.ipv4_hijacking_internet || snap.usb.ipv6_hijacking_internet;
+                    let (panel_bg, title_col, title_txt) = if active_hijack {
+                        (
+                            t.danger_soft,
+                            t.danger_fg,
+                            "PC internet is using iPhone USB",
+                        )
+                    } else {
+                        (
+                            t.warning_soft,
+                            t.warning_fg,
+                            "PC internet may use iPhone data",
+                        )
+                    };
                     egui::Frame::new()
-                        .fill(t.warning_soft)
+                        .fill(panel_bg)
                         .inner_margin(egui::Margin::symmetric(20, 16))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 8.0;
                             ui.label(
-                                egui::RichText::new("Tailscale not reachable")
+                                egui::RichText::new(title_txt)
                                     .size(14.0)
                                     .strong()
-                                    .color(t.warning_fg),
+                                    .color(title_col),
                             );
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(
-                                        "Bound to localhost (127.0.0.1). Make sure Tailscale is running and signed in, or switch to Local Wi-Fi.",
+                                        "Disable internet routing on the iPhone USB adapter so your PC stays on Wi-Fi or Ethernet. USB streaming stays locked until this is done.",
                                     )
                                     .size(12.5)
                                     .color(t.fg),
@@ -1390,43 +1604,201 @@ impl PulsyxGuiApp {
                             );
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
-                                let retry_lbl = if snap.refreshing_tailscale || snap.transitioning {
-                                    "Retrying..."
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if snap.usb_configuring {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("Applying...")
+                                            .size(12.5)
+                                            .color(t.fg_muted),
+                                    );
                                 } else {
-                                    "Retry Tailscale"
-                                };
-                                let retry_btn = secondary_button(t, retry_lbl);
-                                if ui
-                                    .add_enabled(
-                                        !snap.refreshing_tailscale && !snap.transitioning,
-                                        retry_btn,
+                                    let block_btn = egui::Button::new(
+                                        egui::RichText::new("Block USB Internet")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(egui::Color32::WHITE),
                                     )
-                                    .on_hover_text("Attempt to bind to your Tailscale IP again")
-                                    .clicked()
-                                {
-                                    self.bind_mode = BindMode::TailscaleAuto;
-                                    self.start_or_restart();
-                                }
+                                    .fill(t.accent)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(4.0)
+                                    .min_size(egui::vec2(138.0, 30.0));
+                                    if ui
+                                        .add(block_btn)
+                                        .on_hover_text(
+                                            "Needs Windows admin approval once — keeps USB audio local and blocks cellular data",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.trigger_block_usb_internet(true);
+                                    }
 
-                                let lan_btn = secondary_button(t, "Use Local Wi-Fi");
-                                if ui
-                                    .add_enabled(!snap.transitioning, lan_btn)
-                                    .on_hover_text(
-                                        "Stream over your local Wi-Fi network instead of Tailscale",
-                                    )
-                                    .clicked()
-                                {
-                                    self.bind_mode = BindMode::AllInterfaces;
-                                    self.start_or_restart();
+                                    let ref_btn = secondary_button(t, "Refresh")
+                                        .min_size(egui::vec2(72.0, 30.0));
+                                    if ui
+                                        .add_enabled(!snap.refreshing_tailscale, ref_btn)
+                                        .clicked()
+                                    {
+                                        self.controller.request_refresh_tailscale();
+                                    }
+
+                                    let ts_btn = secondary_button(t, "Use Tailscale")
+                                        .min_size(egui::vec2(96.0, 30.0));
+                                    if ui.add_enabled(!snap.transitioning, ts_btn).clicked() {
+                                        self.bind_mode = BindMode::TailscaleAuto;
+                                        self.start_or_restart();
+                                    }
                                 }
                             });
-                            ui.add_space(4.0);
-                            ui.add(egui::Hyperlink::from_label_and_url(
-                                egui::RichText::new("Open Tailscale DNS Settings")
-                                    .size(12.0)
-                                    .color(t.warning_fg),
-                                "https://login.tailscale.com/admin/dns",
-                            ));
+                        });
+                } else if snap.running && snap.fell_back_to_localhost {
+                    egui::Frame::new()
+                        .fill(t.warning_soft)
+                        .inner_margin(egui::Margin::symmetric(20, 16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            if snap.usb_mode {
+                                ui.label(
+                                    egui::RichText::new("iPhone USB not detected")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(t.warning_fg),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Plug in your iPhone via USB, turn on Personal Hotspot (USB), and make sure Apple Devices / iTunes USB drivers are installed.",
+                                        )
+                                        .size(12.5)
+                                        .color(t.fg),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let retry_lbl = if snap.refreshing_tailscale || snap.transitioning {
+                                        "Retrying..."
+                                    } else {
+                                        "Retry USB"
+                                    };
+                                    let retry_btn = secondary_button(t, retry_lbl);
+                                    if ui
+                                        .add_enabled(
+                                            !snap.refreshing_tailscale && !snap.transitioning,
+                                            retry_btn,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.bind_mode = BindMode::IphoneUsb;
+                                        self.start_or_restart();
+                                    }
+
+                                    let ts_btn = secondary_button(t, "Use Tailscale");
+                                    if ui.add_enabled(!snap.transitioning, ts_btn).clicked() {
+                                        self.bind_mode = BindMode::TailscaleAuto;
+                                        self.start_or_restart();
+                                    }
+                                });
+                            } else if snap.lan_mode {
+                                ui.label(
+                                    egui::RichText::new("No local Wi-Fi or Ethernet network detected")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(t.warning_fg),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Connect your PC to your home Wi-Fi or Ethernet router, or switch to Tailscale / iPhone USB.",
+                                        )
+                                        .size(12.5)
+                                        .color(t.fg),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let retry_lbl = if snap.refreshing_tailscale || snap.transitioning {
+                                        "Retrying..."
+                                    } else {
+                                        "Retry Wi-Fi"
+                                    };
+                                    let retry_btn = secondary_button(t, retry_lbl);
+                                    if ui
+                                        .add_enabled(
+                                            !snap.refreshing_tailscale && !snap.transitioning,
+                                            retry_btn,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.bind_mode = BindMode::LocalWifi;
+                                        self.start_or_restart();
+                                    }
+
+                                    let ts_btn = secondary_button(t, "Use Tailscale");
+                                    if ui.add_enabled(!snap.transitioning, ts_btn).clicked() {
+                                        self.bind_mode = BindMode::TailscaleAuto;
+                                        self.start_or_restart();
+                                    }
+                                });
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Tailscale not reachable")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(t.warning_fg),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Bound to localhost (127.0.0.1). Make sure Tailscale is running and signed in, or switch to Local Wi-Fi.",
+                                        )
+                                        .size(12.5)
+                                        .color(t.fg),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    let retry_lbl = if snap.refreshing_tailscale || snap.transitioning {
+                                        "Retrying..."
+                                    } else {
+                                        "Retry Tailscale"
+                                    };
+                                    let retry_btn = secondary_button(t, retry_lbl);
+                                    if ui
+                                        .add_enabled(
+                                            !snap.refreshing_tailscale && !snap.transitioning,
+                                            retry_btn,
+                                        )
+                                        .on_hover_text("Attempt to bind to your Tailscale IP again")
+                                        .clicked()
+                                    {
+                                        self.bind_mode = BindMode::TailscaleAuto;
+                                        self.start_or_restart();
+                                    }
+
+                                    let lan_btn = secondary_button(t, "Use Local Wi-Fi");
+                                    if ui
+                                        .add_enabled(!snap.transitioning, lan_btn)
+                                        .on_hover_text(
+                                            "Stream over your local Wi-Fi network instead of Tailscale",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.bind_mode = BindMode::LocalWifi;
+                                        self.start_or_restart();
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.add(egui::Hyperlink::from_label_and_url(
+                                    egui::RichText::new("Open Tailscale DNS Settings")
+                                        .size(12.0)
+                                        .color(t.warning_fg),
+                                    "https://login.tailscale.com/admin/dns",
+                                ));
+                            }
                         });
                 } else {
                     let band_rect = ui.available_rect_before_wrap();
@@ -1460,7 +1832,7 @@ impl PulsyxGuiApp {
                                                                     egui::Image::new(tex)
                                                                         .alt_text(format!(
                                                                             "QR code for stream URL {}",
-                                                                            active_url.as_deref().unwrap_or("")
+                                                                            qr_target.as_deref().unwrap_or("")
                                                                         ))
                                                                         .fit_to_exact_size(
                                                                             egui::vec2(
@@ -1551,6 +1923,7 @@ impl PulsyxGuiApp {
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
                                                     let ref_lbl = if snap.refreshing_tailscale {
                                                         "Refreshing..."
                                                     } else {
@@ -1563,10 +1936,32 @@ impl PulsyxGuiApp {
                                                             !snap.refreshing_tailscale,
                                                             ref_btn,
                                                         )
-                                                        .on_hover_text("Re-check Tailscale connection and streaming addresses")
+                                                        .on_hover_text("Re-check network interfaces and streaming addresses")
                                                         .clicked()
                                                     {
                                                         self.controller.request_refresh_tailscale();
+                                                    }
+                                                    if snap.lan_mode
+                                                        && snap.lan_https_enabled
+                                                        && snap.lan_setup_url.is_some()
+                                                    {
+                                                        let cert_lbl = if self.show_lan_cert_qr {
+                                                            "Stream QR"
+                                                        } else {
+                                                            "HTTPS Cert"
+                                                        };
+                                                        let cert_btn = secondary_button(t, cert_lbl)
+                                                            .min_size(egui::vec2(76.0, 26.0));
+                                                        if ui
+                                                            .add(cert_btn)
+                                                            .on_hover_text(
+                                                                "Show one-time Local CA certificate QR for iPhone HTTPS (Opus + PulsyxUDP)",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.show_lan_cert_qr =
+                                                                !self.show_lan_cert_qr;
+                                                        }
                                                     }
                                                 },
                                             );
@@ -1574,7 +1969,74 @@ impl PulsyxGuiApp {
 
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
-                                            if snap.tailscale.ipv4.is_some() {
+                                            if snap.usb_mode || self.bind_mode == BindMode::IphoneUsb {
+                                                if snap.usb.is_internet_protected() {
+                                                    transport_status_label(
+                                                        ui,
+                                                        "iPhone USB · Wired (TCP)",
+                                                        true,
+                                                        t.success,
+                                                        t.success_fg,
+                                                    );
+                                                } else if snap.usb.is_connected() {
+                                                    transport_status_label(
+                                                        ui,
+                                                        "iPhone USB · Gateway Active",
+                                                        false,
+                                                        t.warning,
+                                                        t.warning_fg,
+                                                    );
+                                                } else {
+                                                    transport_status_label(
+                                                        ui,
+                                                        "iPhone USB · Not plugged in",
+                                                        false,
+                                                        t.warning,
+                                                        t.warning_fg,
+                                                    );
+                                                }
+                                            } else if snap.lan_mode
+                                                || self.bind_mode == BindMode::LocalWifi
+                                            {
+                                                let adapter = snap
+                                                    .lan
+                                                    .adapter_alias
+                                                    .as_deref()
+                                                    .unwrap_or(if snap.lan.is_wifi {
+                                                        "Wi-Fi"
+                                                    } else {
+                                                        "LAN"
+                                                    });
+                                                if snap.lan.ipv4.is_none() {
+                                                    transport_status_label(
+                                                        ui,
+                                                        "Local Wi-Fi · No router connection",
+                                                        false,
+                                                        t.warning,
+                                                        t.warning_fg,
+                                                    );
+                                                } else if snap.lan_https_enabled {
+                                                    transport_status_label(
+                                                        ui,
+                                                        &format!(
+                                                            "Local Wi-Fi · HTTPS + HTTP ({adapter})"
+                                                        ),
+                                                        true,
+                                                        t.success,
+                                                        t.success_fg,
+                                                    );
+                                                } else {
+                                                    transport_status_label(
+                                                        ui,
+                                                        &format!(
+                                                            "Local Wi-Fi · HTTP WSTCP ({adapter})"
+                                                        ),
+                                                        true,
+                                                        t.fg_muted,
+                                                        t.fg_muted,
+                                                    );
+                                                }
+                                            } else if snap.tailscale.ipv4.is_some() {
                                                 if snap.https_serve_enabled {
                                                     transport_status_label(
                                                         ui,
@@ -1604,11 +2066,11 @@ impl PulsyxGuiApp {
                                         });
 
                                         ui.add_space(8.0);
-                                        if let Some(primary) = active_url {
+                                        if let Some(primary) = qr_target {
                                             let is_copied = self
                                                 .copied_until
                                                 .is_some_and(|until| Instant::now() < until);
-                                            if snap.urls.len() > 1 {
+                                            if !self.show_lan_cert_qr && snap.urls.len() > 1 {
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 8.0;
                                                     let row_h = 28.0;
@@ -1690,7 +2152,83 @@ impl PulsyxGuiApp {
                                             }
 
                                             ui.add_space(8.0);
-                                            if snap.tailscale.dns_name.is_some()
+                                            if snap.usb_mode {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            "PC internet stays on Wi-Fi / Ethernet · USB audio is local-only.",
+                                                        )
+                                                        .size(12.0)
+                                                        .color(t.fg_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else if self.show_lan_cert_qr {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(
+                                                            "Scan once on iPhone to install Pulsyx Local CA, then enable Full Trust in Settings → About → Certificate Trust Settings.",
+                                                        )
+                                                        .size(12.0)
+                                                        .color(t.fg_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            } else if snap.lan_mode {
+                                                if snap.lan_configuring {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spinner();
+                                                        ui.label(
+                                                            egui::RichText::new("Updating Windows Firewall...")
+                                                                .size(12.0)
+                                                                .color(t.fg_muted),
+                                                        );
+                                                    });
+                                                } else if snap.lan.firewall_allowed == Some(false) {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        let fw_btn = secondary_button(t, "Allow Firewall")
+                                                            .min_size(egui::vec2(100.0, 26.0));
+                                                        if ui
+                                                            .add(fw_btn)
+                                                            .on_hover_text(
+                                                                "Add Private LocalSubnet firewall rule (needs admin once) so phones on your Wi-Fi can connect",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            let port = snap
+                                                                .local_addr
+                                                                .map(|a| a.port())
+                                                                .unwrap_or(self.draft.port);
+                                                            self.controller
+                                                                .request_allow_wifi_firewall(port);
+                                                        }
+                                                        ui.label(
+                                                            egui::RichText::new(if snap.lan_https_enabled {
+                                                                "Click HTTPS Cert once for Opus"
+                                                            } else {
+                                                                "Private Wi-Fi TCP blocked?"
+                                                            })
+                                                            .size(12.0)
+                                                            .color(t.fg_muted),
+                                                        );
+                                                    });
+                                                } else {
+                                                    let hint_txt = if snap.lan_https_enabled {
+                                                        "Same Wi-Fi router · HTTP works in 1 tap, or click HTTPS Cert once for Opus + PulsyxUDP."
+                                                    } else {
+                                                        "Scan the QR code with your phone on the same Wi-Fi — no app needed."
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(hint_txt)
+                                                                .size(12.0)
+                                                                .color(t.fg_muted),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            } else if snap.tailscale.dns_name.is_some()
                                                 && (snap.https_busy || !snap.https_serve_enabled)
                                             {
                                                 ui.horizontal(|ui| {
@@ -1778,6 +2316,15 @@ impl PulsyxGuiApp {
             .unwrap_or("");
         let transport_str = if !snap.running {
             "--"
+        } else if snap.usb_mode {
+            "HTTP · WSTCP (iPhone USB)"
+        } else if snap.lan_mode {
+            match (diag_tx, snap.lan_https_enabled) {
+                ("webrtc-dc", true) => "Local Wi-Fi · HTTPS · WebRTC (UDP Fast)",
+                ("webrtc", true) => "Local Wi-Fi · HTTPS · WebRTC (UDP NetEQ)",
+                (_, true) => "Local Wi-Fi · HTTPS + HTTP",
+                (_, false) => "Local Wi-Fi · HTTP (WSTCP)",
+            }
         } else if diag_tx == "webrtc-dc" {
             if snap.https_serve_enabled {
                 "HTTPS · WebRTC (UDP Fast)"
@@ -1899,6 +2446,25 @@ impl PulsyxGuiApp {
                                     .unwrap_or_else(|| "None".to_string()),
                                 snap.tailscale.dns_name.as_deref().unwrap_or("None"),
                             );
+                            if let Some(lan_ip) = snap.lan.ipv4 {
+                                let adapter = snap
+                                    .lan
+                                    .adapter_alias
+                                    .as_deref()
+                                    .unwrap_or(if snap.lan.is_wifi { "Wi-Fi" } else { "LAN" });
+                                summary.push_str(&format!("\nLAN IP: {lan_ip} ({adapter})"));
+                            }
+                            if let Some(lan_https) = &snap.lan_https_url {
+                                summary.push_str(&format!("\nLocal HTTPS: {lan_https}"));
+                            }
+                            if let Some(usb_ip) = snap.usb.ipv4 {
+                                let usb_status = if snap.usb.is_internet_protected() {
+                                    "local-only"
+                                } else {
+                                    "gateway active"
+                                };
+                                summary.push_str(&format!("\nUSB IP: {usb_ip} ({usb_status})"));
+                            }
                             if let Some(d) = &snap.client_diagnostics {
                                 let adaptive_lbl = if d.adaptive {
                                     format!("On (effective target {} ms)", d.effective_target_ms)
@@ -2073,6 +2639,22 @@ impl PulsyxGuiApp {
                         .as_deref()
                         .unwrap_or("None");
                     stat_kv_row(ui, t, "MagicDNS", dns);
+                    if let Some(lan_ip) = snap.lan.ipv4 {
+                        let adapter = snap
+                            .lan
+                            .adapter_alias
+                            .as_deref()
+                            .unwrap_or(if snap.lan.is_wifi { "Wi-Fi" } else { "LAN" });
+                        stat_kv_row(ui, t, "LAN IP", &format!("{lan_ip} ({adapter})"));
+                    }
+                    if let Some(usb_ip) = snap.usb.ipv4 {
+                        let usb_lbl = if snap.usb.is_internet_protected() {
+                            format!("{usb_ip} (Local-only)")
+                        } else {
+                            format!("{usb_ip} (Gateway active)")
+                        };
+                        stat_kv_row(ui, t, "iPhone USB", &usb_lbl);
+                    }
                     stat_kv_row(
                         ui,
                         t,
@@ -2122,6 +2704,8 @@ impl PulsyxGuiApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if snap.running && self.has_pending_changes() {
+                            let apply_usb_blocked = self.bind_mode == BindMode::IphoneUsb
+                                && self.usb_needs_block(snap);
                             let apply_btn = egui::Button::new(
                                 egui::RichText::new("Apply & Restart")
                                     .strong()
@@ -2132,13 +2716,19 @@ impl PulsyxGuiApp {
                             .stroke(egui::Stroke::NONE)
                             .corner_radius(4.0)
                             .min_size(egui::vec2(126.0, 32.0));
-                            if ui
-                                .add_enabled(
-                                    !snap.transitioning && !self.has_validation_errors(),
-                                    apply_btn,
-                                )
-                                .clicked()
-                            {
+                            let apply_resp = ui.add_enabled(
+                                !snap.transitioning
+                                    && !snap.usb_configuring
+                                    && !self.has_validation_errors()
+                                    && !apply_usb_blocked,
+                                apply_btn,
+                            );
+                            if apply_usb_blocked {
+                                apply_resp.clone().on_hover_text(
+                                    "Click Block USB Internet first so PC traffic stays on Wi-Fi or Ethernet",
+                                );
+                            }
+                            if apply_resp.clicked() {
                                 self.start_or_restart();
                             }
 
@@ -2156,6 +2746,7 @@ impl PulsyxGuiApp {
                             self.bind_mode = BindMode::TailscaleAuto;
                             self.custom_ip.clear();
                             self.port_str = self.draft.port.to_string();
+                            self.ui_scale = UiScale::Auto;
                             self.persist_now();
                         }
                     });
@@ -2330,6 +2921,8 @@ impl PulsyxGuiApp {
                                         ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
                                         for mode in [
                                             BindMode::TailscaleAuto,
+                                            BindMode::IphoneUsb,
+                                            BindMode::LocalWifi,
                                             BindMode::AllInterfaces,
                                             BindMode::Localhost,
                                             BindMode::Custom,
@@ -2372,6 +2965,117 @@ impl PulsyxGuiApp {
                                 )
                                 .wrap(),
                             );
+
+                            if self.bind_mode == BindMode::LocalWifi {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if snap.lan_configuring {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new("Updating Windows Firewall...")
+                                                .size(12.0)
+                                                .color(t.fg_muted),
+                                        );
+                                    } else if let Some(lan_ip) = snap.lan.ipv4 {
+                                        let adapter = snap
+                                            .lan
+                                            .adapter_alias
+                                            .as_deref()
+                                            .unwrap_or("LAN");
+                                        ui.label(
+                                            egui::RichText::new(format!("{lan_ip} ({adapter})"))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(t.fg_muted),
+                                        );
+                                        if snap.lan.firewall_allowed == Some(false) {
+                                            let fw_btn = secondary_button(t, "Allow Firewall")
+                                                .min_size(egui::vec2(96.0, 26.0));
+                                            if ui
+                                                .add(fw_btn)
+                                                .on_hover_text(
+                                                    "Add Private LocalSubnet firewall rule (needs admin once)",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.controller
+                                                    .request_allow_wifi_firewall(self.draft.port);
+                                            }
+                                        } else if snap.lan.firewall_allowed == Some(true) {
+                                            ui.label(
+                                                egui::RichText::new("Firewall OK")
+                                                    .size(12.0)
+                                                    .color(t.success_fg),
+                                            );
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("No local Wi-Fi / LAN detected")
+                                                .size(12.0)
+                                                .color(t.warning_fg),
+                                        );
+                                    }
+                                });
+                            } else if self.bind_mode == BindMode::IphoneUsb || snap.usb.is_connected() {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if snap.usb_configuring {
+                                        ui.spinner();
+                                        ui.label(
+                                            egui::RichText::new("Updating USB adapter...")
+                                                .size(12.0)
+                                                .color(t.fg_muted),
+                                        );
+                                    } else if self.usb_needs_block(snap) {
+                                        let block_btn = egui::Button::new(
+                                            egui::RichText::new("Block USB Internet")
+                                                .strong()
+                                                .size(12.0)
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(t.accent)
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(4.0)
+                                        .min_size(egui::vec2(130.0, 28.0));
+                                        if ui
+                                            .add(block_btn)
+                                            .on_hover_text(
+                                                "Disable internet routing on Apple USB Ethernet (needs admin once)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.trigger_block_usb_internet(
+                                                self.bind_mode == BindMode::IphoneUsb,
+                                            );
+                                        }
+                                    } else if snap.usb.is_internet_protected() {
+                                        ui.label(
+                                            egui::RichText::new("USB local-only · PC internet safe")
+                                                .size(12.0)
+                                                .color(t.success_fg),
+                                        );
+                                        let reset_btn = secondary_button(t, "Reset USB Adapter")
+                                            .min_size(egui::vec2(118.0, 26.0));
+                                        if ui
+                                            .add(reset_btn)
+                                            .on_hover_text(
+                                                "Restore DHCP and normal iPhone USB tethering (needs admin)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.controller.request_reset_usb_adapter();
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("Plug in iPhone + enable Personal Hotspot")
+                                                .size(12.0)
+                                                .color(t.fg_muted),
+                                        );
+                                    }
+                                });
+                            }
                         });
                 });
                 let cols_bottom = ui.cursor().top();
@@ -2382,6 +3086,54 @@ impl PulsyxGuiApp {
                     cols_bottom,
                     t.border,
                 );
+                draw_h_rule(ui, t.border);
+
+                // Interface Scale Band (HiDPI / 1440p 100% readability)
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(20, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.label(
+                                egui::RichText::new("Interface Scale")
+                                    .size(12.5)
+                                    .color(t.fg_muted),
+                            );
+                            let prev_scale = self.ui_scale;
+                            hero_segmented(
+                                ui,
+                                t,
+                                &mut self.ui_scale,
+                                &[
+                                    (UiScale::Auto, "Auto"),
+                                    (UiScale::Scale100, "100%"),
+                                    (UiScale::Scale115, "115%"),
+                                    (UiScale::Scale125, "125%"),
+                                    (UiScale::Scale140, "140%"),
+                                ],
+                            );
+                            if self.ui_scale != prev_scale {
+                                self.persist_now();
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let active_pct = (self.applied_zoom * 100.0).round() as u32;
+                                    let hint = if self.ui_scale == UiScale::Auto {
+                                        format!("Active {active_pct}% · Ctrl +/-")
+                                    } else {
+                                        "Ctrl +/- · Ctrl 0 Auto".to_string()
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(hint)
+                                            .size(12.0)
+                                            .color(t.fg_subtle),
+                                    );
+                                },
+                            );
+                        });
+                    });
                 draw_h_rule(ui, t.border);
 
                 // Advanced Toggle Band
@@ -2498,8 +3250,8 @@ impl PulsyxGuiApp {
                                 hero_switch_row(
                                     ui,
                                     t,
-                                    "Tailscale HTTPS by Default",
-                                    "Enables AudioWorklet + Opus",
+                                    "HTTPS by Default",
+                                    "Tailscale HTTPS or Local Wi-Fi HTTPS (Opus + PulsyxUDP)",
                                     &mut self.draft.prefer_https,
                                 );
                             });
@@ -2669,28 +3421,42 @@ impl PulsyxGuiApp {
         }
 
         if !ui.ctx().egui_wants_keyboard_input() {
-            let (tab_shortcut, refresh_ts, toggle_stream, copy_url) = ui.ctx().input(|i| {
-                let cmd = i.modifiers.command;
-                let tab = if cmd && i.key_pressed(egui::Key::Num1) {
-                    Some(GuiTab::Broadcast)
-                } else if cmd && i.key_pressed(egui::Key::Num2) {
-                    Some(GuiTab::Stats)
-                } else if cmd && i.key_pressed(egui::Key::Num3) {
-                    Some(GuiTab::Preferences)
-                } else if cmd && i.key_pressed(egui::Key::Num4) {
-                    Some(GuiTab::Logs)
-                } else {
-                    None
-                };
-                (
-                    tab,
-                    i.key_pressed(egui::Key::F5),
-                    cmd && i.key_pressed(egui::Key::Enter),
-                    cmd && i.modifiers.shift && i.key_pressed(egui::Key::C),
-                )
-            });
+            let (tab_shortcut, refresh_ts, toggle_stream, copy_url, zoom_in, zoom_out, zoom_reset) =
+                ui.ctx().input(|i| {
+                    let cmd = i.modifiers.command;
+                    let tab = if cmd && i.key_pressed(egui::Key::Num1) {
+                        Some(GuiTab::Broadcast)
+                    } else if cmd && i.key_pressed(egui::Key::Num2) {
+                        Some(GuiTab::Stats)
+                    } else if cmd && i.key_pressed(egui::Key::Num3) {
+                        Some(GuiTab::Preferences)
+                    } else if cmd && i.key_pressed(egui::Key::Num4) {
+                        Some(GuiTab::Logs)
+                    } else {
+                        None
+                    };
+                    (
+                        tab,
+                        i.key_pressed(egui::Key::F5),
+                        cmd && i.key_pressed(egui::Key::Enter),
+                        cmd && i.modifiers.shift && i.key_pressed(egui::Key::C),
+                        cmd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                        cmd && i.key_pressed(egui::Key::Minus),
+                        cmd && i.key_pressed(egui::Key::Num0),
+                    )
+                });
             if let Some(tab) = tab_shortcut {
                 self.active_tab = tab;
+            }
+            if zoom_in {
+                self.ui_scale = self.ui_scale.step_up(self.applied_zoom);
+                self.persist_now();
+            } else if zoom_out {
+                self.ui_scale = self.ui_scale.step_down(self.applied_zoom);
+                self.persist_now();
+            } else if zoom_reset {
+                self.ui_scale = UiScale::Auto;
+                self.persist_now();
             }
             if refresh_ts && !snap.refreshing_tailscale {
                 self.controller.request_refresh_tailscale();
@@ -2775,16 +3541,61 @@ impl PulsyxGuiApp {
                 }
             });
     }
+    fn sync_ui_scale(&mut self, ctx: &egui::Context) {
+        let (native_ppp, current_ppp, monitor_size_pts, inner_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.native_pixels_per_point.unwrap_or(1.0),
+                i.pixels_per_point,
+                vp.monitor_size,
+                vp.inner_rect,
+            )
+        });
+        let monitor_phys_px = monitor_size_pts.map(|s| s * current_ppp);
+        let target_zoom = self.ui_scale.resolve(native_ppp, monitor_phys_px);
+
+        if (target_zoom - self.applied_zoom).abs() > 0.005 {
+            let desired_logical = inner_rect
+                .map(|r| r.size())
+                .unwrap_or(egui::vec2(780.0, 500.0))
+                .max(egui::vec2(780.0, 500.0));
+            ctx.set_zoom_factor(target_zoom);
+            self.applied_zoom = target_zoom;
+            self.pending_window_size = Some(desired_logical);
+            ctx.request_repaint();
+            return;
+        }
+
+        if let Some(desired_logical) = self.pending_window_size {
+            if (ctx.zoom_factor() - self.applied_zoom).abs() <= 0.005 {
+                let mut target = desired_logical;
+                if let Some(mon) = monitor_size_pts {
+                    let max_w = (mon.x - 48.0).max(700.0);
+                    let max_h = (mon.y - 72.0).max(460.0);
+                    target = egui::vec2(target.x.min(max_w), target.y.min(max_h));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                    700.0, 460.0,
+                )));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+                self.pending_window_size = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 impl eframe::App for PulsyxGuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.sync_ui_scale(ui.ctx());
         let snap = self.controller.snapshot();
 
         let repaint_interval = if snap.running
             || snap.transitioning
             || snap.refreshing_tailscale
             || snap.https_busy
+            || snap.usb_configuring
         {
             Duration::from_millis(33)
         } else {
@@ -3571,6 +4382,7 @@ mod tests {
     fn persisted_config_roundtrip() {
         let cfg = PersistedGuiConfig {
             dark_mode: false,
+            ui_scale: UiScale::Scale125,
             volume: 65,
             muted: true,
             settings: StreamSettings {
@@ -3581,8 +4393,25 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: PersistedGuiConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(!parsed.dark_mode);
+        assert_eq!(parsed.ui_scale, UiScale::Scale125);
         assert_eq!(parsed.volume, 65);
         assert!(parsed.muted);
         assert_eq!(parsed.settings.port, 9001);
+    }
+
+    #[test]
+    fn ui_scale_auto_boosts_1440p_and_4k_at_100_percent_without_double_scaling() {
+        // 1080p @ 100% -> 1.0
+        assert!((UiScale::Auto.resolve(1.0, Some(egui::vec2(1920.0, 1080.0))) - 1.0).abs() < 0.001);
+        // 1440p @ 100% -> 1.25
+        assert!((UiScale::Auto.resolve(1.0, Some(egui::vec2(2560.0, 1440.0))) - 1.25).abs() < 0.001);
+        // 3440x1440 ultrawide @ 100% -> 1.25 (not 1.40)
+        assert!((UiScale::Auto.resolve(1.0, Some(egui::vec2(3440.0, 1440.0))) - 1.25).abs() < 0.001);
+        // 4K @ 100% -> 1.40
+        assert!((UiScale::Auto.resolve(1.0, Some(egui::vec2(3840.0, 2160.0))) - 1.40).abs() < 0.001);
+        // 1440p @ 125% Windows scale -> 1.0 (no double-scaling)
+        assert!((UiScale::Auto.resolve(1.25, Some(egui::vec2(2560.0, 1440.0))) - 1.0).abs() < 0.001);
+        // Manual override always wins
+        assert!((UiScale::Scale115.resolve(1.0, Some(egui::vec2(2560.0, 1440.0))) - 1.15).abs() < 0.001);
     }
 }

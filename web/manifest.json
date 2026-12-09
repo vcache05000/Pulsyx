@@ -1,7 +1,7 @@
 {
   "name": "Pulsyx",
   "short_name": "Pulsyx",
-  "description": "Low-latency Windows system audio over Tailscale",
+  "description": "Low-latency Windows system audio over Tailscale, local Wi-Fi, or USB",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0E0E0D",

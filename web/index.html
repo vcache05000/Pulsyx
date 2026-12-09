@@ -84,7 +84,7 @@
         </div>
       </section>
 
-      <section class="controls-band" aria-label="Volume and listening profiles">
+      <section class="controls-band" id="controlsBand" aria-label="Volume and listening profiles">
         <div class="volume-cell">
           <div class="cell-head">
             <h2 class="cell-title">Volume</h2>
@@ -102,7 +102,7 @@
           </div>
         </div>
 
-        <div class="profile-cell">
+        <div class="profile-cell" id="profileCell">
           <div class="cell-head">
             <h2 class="cell-title">Listening Profile</h2>
           </div>
@@ -114,10 +114,6 @@
             <button type="button" class="profile-btn active" data-profile="balanced">
               <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Balanced</span>
               <span class="profile-sub">Daily</span>
-            </button>
-            <button type="button" class="profile-btn" data-profile="saver">
-              <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Saver</span>
-              <span class="profile-sub">Data saver</span>
             </button>
           </nav>
         </div>

@@ -407,6 +407,10 @@ input:focus-visible {
   border-bottom: 1px solid var(--border);
 }
 
+.controls-band.usb-single-col {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .volume-cell {
   padding: 20px 28px;
   display: flex;
@@ -514,7 +518,7 @@ input:focus-visible {
 
 .profile-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -579,6 +583,13 @@ input:focus-visible {
   background: var(--warn-soft);
   border-bottom: 1px solid var(--border);
   padding: 10px 28px;
+}
+
+.hint a {
+  color: var(--fg);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 /* Audio Settings Drawer */

@@ -136,7 +136,7 @@ class FallbackAudioPlayer {
     }
     const rawMs = opts && (opts.minTargetMs !== undefined ? opts.minTargetMs : opts.targetLatencyMs);
     if (rawMs !== undefined) {
-      this.minTargetSec = Math.max(0.02, Math.min(0.4, Number(rawMs) / 1000));
+      this.minTargetSec = Math.max(0.01, Math.min(0.4, Number(rawMs) / 1000));
     }
     if (opts && opts.maxTargetMs !== undefined) {
       this.maxTargetSec = Math.max(
@@ -422,6 +422,8 @@ const el = {
   volumeSlider: document.getElementById('volumeSlider'),
   volumeVal: document.getElementById('volumeVal'),
   muteBtn: document.getElementById('muteBtn'),
+  controlsBand: document.getElementById('controlsBand'),
+  profileCell: document.getElementById('profileCell'),
   httpHint: document.getElementById('httpHint'),
   bgAudio: document.getElementById('bgAudio'),
   keepaliveAudio: document.getElementById('keepaliveAudio'),
@@ -432,6 +434,7 @@ const el = {
   settingsSheet: document.getElementById('settingsSheet'),
   sheetBackdrop: document.getElementById('sheetBackdrop'),
   closeSheetBtn: document.getElementById('closeSheetBtn'),
+  transportGroup: document.getElementById('transportGroup'),
   bitrateGroup: document.getElementById('bitrateGroup'),
   opusFrameGroup: document.getElementById('opusFrameGroup'),
   redGroup: document.getElementById('redGroup'),
@@ -443,6 +446,7 @@ const el = {
 };
 
 const AUDIO_PREFS_KEY = 'pulsyx-audio-prefs';
+const IS_USB_HOST = /^172\.20\.10\.\d+$/.test(location.hostname);
 
 const state = {
   playing: false,
@@ -450,10 +454,19 @@ const state = {
   muted: false,
   volumeSendTimer: null,
   lastVolumeSentAt: 0,
-  profile: 'balanced',
+  usbMode: IS_USB_HOST,
+  lanMode: false,
+  localHttpsUrl: null,
+  hasLocalCert: false,
+  serverWebRtc: !IS_USB_HOST,
+  profile: IS_USB_HOST ? 'studio' : 'balanced',
   transportPref: 'webrtc',
   activeTransport: 'ws',
-  codec: window.RTCPeerConnection && window.isSecureContext ? 'opus' : 'adpcm',
+  codec: IS_USB_HOST
+    ? 'pcm16'
+    : window.RTCPeerConnection && window.isSecureContext
+      ? 'opus'
+      : 'adpcm',
   userSelectedCodec: false,
   opusSupported: false,
   webCodecsOpusSupported: false,
@@ -463,8 +476,8 @@ const state = {
   webrtcRed: true,
   channels: 2,
   adaptiveBuffer: true,
-  targetLatencyMs: 0,
-  effectiveTargetMs: 0,
+  targetLatencyMs: IS_USB_HOST ? 25 : 0,
+  effectiveTargetMs: IS_USB_HOST ? 25 : 0,
   neteqTargetMs: 0,
   neteqMinMs: 0,
   wsPipelineReady: false,
@@ -566,8 +579,10 @@ function loadAudioPrefs() {
     const raw = localStorage.getItem(AUDIO_PREFS_KEY);
     if (!raw) return;
     const p = JSON.parse(raw);
-    if (p.profile === 'studio' || p.profile === 'balanced' || p.profile === 'saver' || p.profile === 'custom') {
+    if (p.profile === 'studio' || p.profile === 'balanced' || p.profile === 'custom') {
       state.profile = p.profile;
+    } else if (p.profile === 'saver') {
+      state.profile = 'balanced';
     }
     if (p.transportPref === 'ws') {
       state.transportPref = 'ws';
@@ -597,17 +612,35 @@ function loadAudioPrefs() {
     }
     state.adaptiveBuffer = true;
     if (Number.isFinite(Number(p.targetLatencyMs))) {
-      const minMs = desiredWebRtcMode() === 'media' ? 0 : 20;
+      const minMs = desiredWebRtcMode() === 'media' ? 0 : state.usbMode ? 10 : 20;
       state.targetLatencyMs = Math.max(minMs, Math.min(400, Number(p.targetLatencyMs)));
       state.effectiveTargetMs = state.targetLatencyMs;
+    }
+    if (state.usbMode) {
+      applyUsbImplicitProfile();
     }
   } catch {
     // Ignore malformed saved prefs
   }
 }
 
+function applyUsbImplicitProfile() {
+  if (!state.usbMode) return;
+  if (state.profile !== 'custom') {
+    state.profile = 'studio';
+    state.codec = 'pcm16';
+    state.channels = 2;
+    state.targetLatencyMs = 25;
+    state.effectiveTargetMs = 25;
+  } else if (!state.userSelectedCodec || state.codec === 'opus') {
+    state.codec = 'pcm16';
+  }
+}
+
 function desiredWebRtcMode() {
   if (
+    !state.usbMode &&
+    state.serverWebRtc &&
     window.RTCPeerConnection &&
     window.isSecureContext &&
     state.transportPref !== 'ws' &&
@@ -623,7 +656,22 @@ function canUseWebRtc() {
 }
 
 function syncSettingsControls() {
-  const rtcCapable = Boolean(window.RTCPeerConnection && window.isSecureContext);
+  const rtcCapable = Boolean(
+    !state.usbMode && state.serverWebRtc && window.RTCPeerConnection && window.isSecureContext
+  );
+  if (el.transportGroup) {
+    el.transportGroup.classList.toggle('hidden', state.usbMode || !state.serverWebRtc);
+  }
+  if (el.profileCell) {
+    el.profileCell.classList.toggle('hidden', state.usbMode);
+  }
+  if (el.controlsBand) {
+    el.controlsBand.classList.toggle('usb-single-col', state.usbMode);
+    el.controlsBand.setAttribute(
+      'aria-label',
+      state.usbMode ? 'Volume' : 'Volume and listening profiles'
+    );
+  }
   document.querySelectorAll('#transportSeg .seg-btn').forEach((b) => {
     if (b.dataset.transport === 'webrtc') {
       b.disabled = !rtcCapable;
@@ -663,10 +711,11 @@ function syncSettingsControls() {
   if (el.latencyLabel) {
     el.latencyLabel.textContent = usingNetEq ? 'NetEQ Target Buffer' : 'Min Jitter Buffer';
   }
-  if (!usingNetEq && state.targetLatencyMs < 20) {
-    state.targetLatencyMs = 20;
+  const minSliderMs = usingNetEq ? 0 : state.usbMode ? 10 : 20;
+  if (state.targetLatencyMs < minSliderMs) {
+    state.targetLatencyMs = minSliderMs;
   }
-  el.latencySlider.min = usingNetEq ? '0' : '20';
+  el.latencySlider.min = String(minSliderMs);
   el.latencySlider.value = String(state.targetLatencyMs);
   updateSliderTrack(el.latencySlider);
   const presets = usingNetEq
@@ -675,11 +724,17 @@ function syncSettingsControls() {
         [25, '25 ms'],
         [80, '80 ms'],
       ]
-    : [
-        [30, '30 ms'],
-        [50, '50 ms'],
-        [120, '120 ms'],
-      ];
+    : state.usbMode
+      ? [
+          [15, '15 ms'],
+          [25, '25 ms'],
+          [50, '50 ms'],
+        ]
+      : [
+          [30, '30 ms'],
+          [50, '50 ms'],
+          [120, '120 ms'],
+        ];
   const chips = document.querySelectorAll('.preset-row .chip');
   chips.forEach((b, idx) => {
     if (presets[idx]) {
@@ -742,10 +797,27 @@ async function fetchHostInfo() {
     const info = await res.json();
     state.sampleRate = info.sampleRate || 48000;
     state.frameMs = info.frameMs || 10;
+    state.usbMode = Boolean(info.usbMode) || IS_USB_HOST;
+    state.lanMode = Boolean(info.lanMode) && !state.usbMode;
+    state.localHttpsUrl = typeof info.localHttpsUrl === 'string' ? info.localHttpsUrl : null;
+    state.hasLocalCert = Boolean(info.hasLocalCert);
+    state.serverWebRtc =
+      info.webrtc !== false && !state.usbMode && (!state.lanMode || window.isSecureContext);
     el.deviceLabel.textContent = info.deviceName || 'Windows System Audio';
     if (!state.playing && typeof info.volume === 'number') {
       applyRemoteVolume(info.volume, Boolean(info.muted));
     }
+    if (state.usbMode) {
+      if (!state.playing) {
+        applyUsbImplicitProfile();
+      } else if (!state.userSelectedCodec || state.codec === 'opus') {
+        state.codec = 'pcm16';
+      }
+    } else if (state.lanMode && !window.isSecureContext && state.codec === 'opus') {
+      state.codec = 'adpcm';
+    }
+    updateEngineBadge();
+    syncSettingsControls();
     syncAudioSpecs();
   } catch {
     el.deviceLabel.textContent = 'Host unreachable';
@@ -791,24 +863,24 @@ function openSettingsSheet(open) {
 }
 
 function applyProfile(profile) {
-  state.profile = profile;
+  state.profile = profile === 'studio' ? 'studio' : 'balanced';
   state.userSelectedCodec = false;
-  if (profile === 'studio') {
+  if (state.profile === 'studio') {
     setSelectedCodec('pcm16', false);
     setSelectedChannels(2, false);
-    setTargetLatency(40, false);
-  } else if (profile === 'balanced') {
-    const mode = desiredWebRtcMode();
-    setSelectedCodec(state.opusSupported ? 'opus' : 'adpcm', false);
-    setSelectedChannels(2, false);
-    setOpusFrameMs(10, false);
-    setTargetLatency(mode === 'media' ? 0 : mode === 'datachannel' ? 30 : 40, false);
-  } else if (profile === 'saver') {
-    setSelectedCodec(state.opusSupported ? 'opus' : 'adpcm', false);
-    setSelectedChannels(1, false);
-    setOpusBitrate(64000, false);
-    setOpusFrameMs(20, false);
-    setTargetLatency(100, false);
+    setTargetLatency(state.usbMode ? 25 : 40, false);
+  } else {
+    if (state.usbMode) {
+      setSelectedCodec('pcm16', false);
+      setSelectedChannels(2, false);
+      setTargetLatency(25, false);
+    } else {
+      const mode = desiredWebRtcMode();
+      setSelectedCodec(state.opusSupported ? 'opus' : 'adpcm', false);
+      setSelectedChannels(2, false);
+      setOpusFrameMs(10, false);
+      setTargetLatency(mode === 'media' ? 0 : 40, false);
+    }
   }
   syncSettingsControls();
   syncAudioSpecs();
@@ -901,7 +973,9 @@ async function detectOpusSupport() {
     }
   }
   state.webCodecsOpusSupported = supported;
-  const rtcOpus = Boolean(window.RTCPeerConnection && window.isSecureContext);
+  const rtcOpus = Boolean(
+    !state.usbMode && state.serverWebRtc && window.RTCPeerConnection && window.isSecureContext
+  );
   state.opusSupported = supported || rtcOpus;
   if (opusBtn) {
     opusBtn.disabled = !state.opusSupported;
@@ -909,7 +983,7 @@ async function detectOpusSupport() {
       opusBtn.title = rtcOpus
         ? 'Opus low-latency (64–256 kbps · UDP/WS)'
         : 'Opus low-latency (64–256 kbps)';
-      if (!state.userSelectedCodec && state.profile !== 'studio') {
+      if (!state.userSelectedCodec && state.profile !== 'studio' && !state.usbMode) {
         setSelectedCodec('opus', false);
         if (state.profile === 'balanced' && desiredWebRtcMode() === 'media') {
           state.targetLatencyMs = 0;
@@ -920,12 +994,12 @@ async function detectOpusSupport() {
         !state.webCodecsOpusSupported &&
         state.codec === 'opus'
       ) {
-        setSelectedCodec('adpcm', false);
+        setSelectedCodec(state.usbMode ? 'pcm16' : 'adpcm', false);
       }
     } else {
       opusBtn.title = 'Opus requires HTTPS + WebRTC or WebCodecs AudioDecoder';
       if (state.codec === 'opus' || (!state.userSelectedCodec && state.profile !== 'studio')) {
-        setSelectedCodec('adpcm', false);
+        setSelectedCodec(state.usbMode ? 'pcm16' : 'adpcm', false);
       }
     }
   }
@@ -949,7 +1023,34 @@ function setSelectedCodec(codec, notifyServer) {
 
 function updateEngineBadge() {
   const canWorklet = Boolean(window.isSecureContext && window.AudioWorkletNode);
-  el.httpHint.classList.toggle('hidden', canWorklet);
+  if (state.usbMode || canWorklet) {
+    el.httpHint.classList.add('hidden');
+    return;
+  }
+  el.httpHint.textContent = '';
+  if (state.lanMode) {
+    const safeHttps =
+      typeof state.localHttpsUrl === 'string' && state.localHttpsUrl.startsWith('https://')
+        ? state.localHttpsUrl
+        : null;
+    if (!safeHttps) {
+      el.httpHint.classList.add('hidden');
+      return;
+    }
+    el.httpHint.append('Plain HTTP mode (WSTCP) — ');
+    const certLink = document.createElement('a');
+    certLink.href = '/https-setup';
+    certLink.textContent = 'Install Local HTTPS Cert';
+    const openLink = document.createElement('a');
+    openLink.href = safeHttps;
+    openLink.textContent = 'Open HTTPS';
+    el.httpHint.append(certLink, ' then ', openLink, ' for Opus & PulsyxUDP.');
+    el.httpHint.classList.remove('hidden');
+    return;
+  }
+  el.httpHint.textContent =
+    'Plain HTTP mode — enable Tailscale HTTPS on your PC for AudioWorklet and Opus.';
+  el.httpHint.classList.remove('hidden');
 }
 
 function totalDrops() {
@@ -1890,9 +1991,37 @@ function connectWebSocket() {
       const msg = JSON.parse(event.data);
       if (msg.type === 'hello') {
         if (msg.deviceName) el.deviceLabel.textContent = msg.deviceName;
+        if (typeof msg.usbMode === 'boolean') {
+          state.usbMode = msg.usbMode || IS_USB_HOST;
+          if (state.usbMode) {
+            const prevCodec = state.codec;
+            applyUsbImplicitProfile();
+            if (prevCodec !== state.codec) {
+              sendConfigUpdate();
+            }
+          }
+        }
+        if (typeof msg.lanMode === 'boolean') {
+          state.lanMode = msg.lanMode && !state.usbMode;
+        }
+        if (typeof msg.localHttpsUrl === 'string') {
+          state.localHttpsUrl = msg.localHttpsUrl;
+        } else if (msg.localHttpsUrl === null) {
+          state.localHttpsUrl = null;
+        }
+        if (typeof msg.hasLocalCert === 'boolean') {
+          state.hasLocalCert = msg.hasLocalCert;
+        }
+        if (typeof msg.webrtc === 'boolean') {
+          state.serverWebRtc =
+            msg.webrtc && !state.usbMode && (!state.lanMode || window.isSecureContext);
+        }
+        updateEngineBadge();
         if (typeof msg.volume === 'number') {
           applyRemoteVolume(msg.volume, Boolean(msg.muted));
         }
+        syncSettingsControls();
+        syncAudioSpecs();
       } else if (msg.type === 'volume') {
         if (typeof msg.volume === 'number') {
           applyRemoteVolume(msg.volume, Boolean(msg.muted));
@@ -2067,9 +2196,14 @@ function updateSliderTrack(slider) {
 }
 
 function setTargetLatency(ms, persist = true) {
-  const minMs = state.activeTransport === 'webrtc' || desiredWebRtcMode() === 'media' ? 0 : 20;
+  const minMs =
+    state.activeTransport === 'webrtc' || desiredWebRtcMode() === 'media'
+      ? 0
+      : state.usbMode
+        ? 10
+        : 20;
   const raw = Number(ms);
-  const fallback = minMs === 0 ? 0 : 40;
+  const fallback = minMs === 0 ? 0 : state.usbMode ? 25 : 40;
   state.targetLatencyMs = Math.max(minMs, Math.min(400, Number.isFinite(raw) ? raw : fallback));
   state.effectiveTargetMs = Math.max(state.targetLatencyMs, state.effectiveTargetMs);
   syncSettingsControls();

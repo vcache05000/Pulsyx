@@ -4,10 +4,10 @@ use clap::Parser;
 #[command(
     name = "pulsyx",
     version,
-    about = "Capture Windows system audio and stream with low latency over Tailscale to any web browser"
+    about = "Capture Windows system audio and stream with low latency over Tailscale, local Wi-Fi, or iPhone USB to any web browser"
 )]
 pub struct Cli {
-    /// Interface or IP to bind: "auto" (Tailscale IPv4 or 127.0.0.1), "all" (0.0.0.0), "localhost", or an explicit IP
+    /// Interface or IP to bind: "auto" (Tailscale IPv4 or 127.0.0.1), "wifi" (local LAN), "usb" (iPhone USB), "all" (0.0.0.0), "localhost", or an explicit IP
     #[arg(long, default_value = "auto")]
     pub bind: String,
 
@@ -51,7 +51,7 @@ pub struct Cli {
     #[arg(long)]
     pub no_autostart: bool,
 
-    /// Disable automatic Tailscale HTTPS (`tailscale serve`) and use plain HTTP only
+    /// Disable automatic HTTPS (Tailscale serve / Local Wi-Fi TLS) and use plain HTTP only
     #[arg(long)]
     pub http_only: bool,
 }

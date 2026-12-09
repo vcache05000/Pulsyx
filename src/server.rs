@@ -1,29 +1,35 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Query, State, WebSocketUpgrade};
-use axum::http::header;
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
+use rustls::ServerConfig;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use crate::codec::{
     default_opus_bitrate, sanitize_opus_bitrate, sanitize_opus_frame_ms, volume_to_gain,
     ChannelMode, ClientEncoderState, CodecKind, GainSmoother, RawAudioFrame,
 };
-use crate::webrtc::{start_webrtc_session, WebrtcConfig, WebrtcControl, WebrtcMode};
+use crate::tls::LocalTlsBundle;
+use crate::webrtc::{
+    collect_host_ips, start_webrtc_session_with_ips, WebrtcConfig, WebrtcControl, WebrtcMode,
+};
 
 pub type ServerLogFn = Arc<dyn Fn(bool, String) + Send + Sync>;
 
@@ -258,6 +264,12 @@ pub struct AppState {
     pub start_time: Instant,
     pub tailscale_url: Option<String>,
     pub udp_port: u16,
+    pub preferred_ip: Option<IpAddr>,
+    pub allow_webrtc: bool,
+    pub usb_mode: bool,
+    pub lan_mode: bool,
+    pub local_https_url: Option<String>,
+    pub local_tls: Option<Arc<LocalTlsBundle>>,
     pub volume_tx: watch::Sender<VolumeState>,
     pub client_stats: Arc<ClientStatsStore>,
     pub log_sink: Option<ServerLogFn>,
@@ -274,6 +286,10 @@ pub struct HostInfoResponse {
     pub tailscale_url: Option<String>,
     pub codecs: [&'static str; 3],
     pub webrtc: bool,
+    pub usb_mode: bool,
+    pub lan_mode: bool,
+    pub local_https_url: Option<String>,
+    pub has_local_cert: bool,
     pub volume: u8,
     pub muted: bool,
 }
@@ -371,6 +387,79 @@ impl axum::serve::Listener for NodelayListener {
     }
 }
 
+pub struct TlsListener {
+    local_addr: SocketAddr,
+    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    accept_task: JoinHandle<()>,
+}
+
+impl TlsListener {
+    pub fn new(listener: TcpListener, tls_config: Arc<ServerConfig>) -> std::io::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        let acceptor = TlsAcceptor::from(tls_config);
+        let (tx, rx) = mpsc::channel(32);
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let acc = acceptor.clone();
+                        let tx_conn = tx.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(Duration::from_secs(5), acc.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let _ = tx_conn.send((tls_stream, addr)).await;
+                                }
+                                Ok(Err(err)) => {
+                                    debug!(?err, %addr, "TLS handshake failed");
+                                }
+                                Err(_) => {
+                                    debug!(%addr, "TLS handshake timed out");
+                                }
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        warn!(?err, "TLS TCP accept error");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            local_addr,
+            rx,
+            accept_task,
+        })
+    }
+}
+
+impl Drop for TlsListener {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(conn) => conn,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(self.local_addr)
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(serve_index))
@@ -378,6 +467,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/app.js", get(serve_app_js))
         .route("/worklet.js", get(serve_worklet_js))
         .route("/manifest.json", get(serve_manifest))
+        .route("/https-setup", get(serve_https_setup))
+        .route(
+            "/cert/pulsyx-ca.mobileconfig",
+            get(serve_ios_mobileconfig),
+        )
+        .route("/cert/pulsyx-ca.cer", get(serve_ca_cer))
         .route("/api/info", get(api_info))
         .route("/ws", get(ws_handler))
         .with_state(state)
@@ -389,6 +484,23 @@ where
 {
     let app = build_router(state);
     axum::serve(NodelayListener(listener), app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+pub async fn serve_tls<F>(
+    listener: TcpListener,
+    tls_config: Arc<ServerConfig>,
+    state: AppState,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let tls_listener = TlsListener::new(listener, tls_config)?;
+    let app = build_router(state);
+    axum::serve(tls_listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
@@ -441,6 +553,125 @@ async fn serve_manifest() -> impl IntoResponse {
     )
 }
 
+async fn serve_ios_mobileconfig(State(state): State<AppState>) -> Response {
+    let Some(bundle) = &state.local_tls else {
+        return (StatusCode::NOT_FOUND, "Local HTTPS certificate not active").into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-apple-aspen-config"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"pulsyx-local-ca.mobileconfig\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bundle.ios_mobileconfig_xml.clone(),
+    )
+        .into_response()
+}
+
+async fn serve_ca_cer(State(state): State<AppState>) -> Response {
+    let Some(bundle) = &state.local_tls else {
+        return (StatusCode::NOT_FOUND, "Local HTTPS certificate not active").into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, "application/pkix-cert"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"pulsyx-local-ca.cer\"",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bundle.ca_der.clone(),
+    )
+        .into_response()
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+async fn serve_https_setup(State(state): State<AppState>) -> impl IntoResponse {
+    let https_btn = if let Some(url) = &state.local_https_url {
+        let escaped = escape_html(url);
+        format!(
+            r#"<a class="btn btn-primary" href="{escaped}">Open HTTPS Player (Opus + PulsyxUDP)</a>"#
+        )
+    } else {
+        r#"<span class="note">Start Pulsyx with Local Wi-Fi HTTPS enabled to activate the HTTPS link.</span>"#.to_string()
+    };
+
+    let cert_actions = if state.local_tls.is_some() {
+        r#"
+        <a class="btn btn-accent" href="/cert/pulsyx-ca.mobileconfig">1. Install iOS Certificate Profile</a>
+        <a class="btn btn-secondary" href="/cert/pulsyx-ca.cer">Download Android / Desktop CA (.cer)</a>
+        "#
+    } else {
+        r#"<p class="note">Local HTTPS certificate is only generated in Local Wi-Fi mode with HTTPS enabled.</p>"#
+    };
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Pulsyx — Local Wi-Fi HTTPS Setup</title>
+  <style>
+    :root {{ color-scheme: dark; }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 24px 16px;
+      background: #141413; color: #f4f2ec;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }}
+    .wrap {{ max-width: 520px; margin: 0 auto; border: 1px solid #262623; background: #1c1c1a; padding: 22px; }}
+    h1 {{ font-size: 1.2rem; margin: 0 0 6px; }}
+    .sub {{ color: #b8b3a8; font-size: 0.9rem; margin: 0 0 18px; }}
+    .actions {{ display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; }}
+    .btn {{
+      display: block; text-align: center; text-decoration: none;
+      padding: 12px 14px; font-weight: 600; font-size: 0.94rem;
+      border-radius: 4px; border: 1px solid #3d3d38; color: #f4f2ec;
+    }}
+    .btn-accent {{ background: #c9331a; border-color: #c9331a; color: #fff; }}
+    .btn-primary {{ background: #2d8f58; border-color: #2d8f58; color: #fff; }}
+    .btn-secondary {{ background: #252522; }}
+    ol {{ padding-left: 20px; margin: 0 0 18px; color: #d8d3c8; font-size: 0.9rem; }}
+    li + li {{ margin-top: 8px; }}
+    strong {{ color: #f4f2ec; }}
+    .note {{ color: #b8b3a8; font-size: 0.85rem; }}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>Local Wi-Fi HTTPS Setup</h1>
+    <p class="sub">Install once on your phone to unlock <strong>Opus</strong>, <strong>AudioWorklet</strong>, and <strong>PulsyxUDP</strong> over local Wi-Fi.</p>
+    <div class="actions">
+      {cert_actions}
+      {https_btn}
+      <a class="btn btn-secondary" href="/">Continue with Plain HTTP (WSTCP)</a>
+    </div>
+    <ol>
+      <li>Tap <strong>Install iOS Certificate Profile</strong> and allow the download, then open <strong>Settings &rarr; Profile Downloaded &rarr; Install</strong>.</li>
+      <li>Open <strong>Settings &rarr; General &rarr; About &rarr; Certificate Trust Settings</strong> and toggle on <strong>Pulsyx Local CA</strong>.</li>
+      <li>Tap <strong>Open HTTPS Player</strong> above (or scan the stream QR code on your PC).</li>
+    </ol>
+    <p class="note">On Windows, if your phone cannot reach this page, click <strong>Allow Firewall</strong> in the Pulsyx desktop app.</p>
+  </main>
+</body>
+</html>"#
+    );
+    ([(header::CACHE_CONTROL, "no-store")], Html(html))
+}
+
 async fn api_info(State(state): State<AppState>) -> Json<HostInfoResponse> {
     let device_name = state
         .device_name
@@ -456,7 +687,11 @@ async fn api_info(State(state): State<AppState>) -> Json<HostInfoResponse> {
         clients: state.clients.load(Ordering::Relaxed),
         tailscale_url: state.tailscale_url.clone(),
         codecs: ["opus", "pcm16", "adpcm"],
-        webrtc: true,
+        webrtc: state.allow_webrtc,
+        usb_mode: state.usb_mode,
+        lan_mode: state.lan_mode,
+        local_https_url: state.local_https_url.clone(),
+        has_local_cert: state.local_tls.is_some(),
         volume: vol.volume,
         muted: vol.muted,
     })
@@ -603,6 +838,11 @@ async fn handle_ws_client(
         "channels": channels.count(),
         "opusFrameMs": opus_frame_ms,
         "bitrate": active_bps,
+        "webrtc": state.allow_webrtc,
+        "usbMode": state.usb_mode,
+        "lanMode": state.lan_mode,
+        "localHttpsUrl": state.local_https_url,
+        "hasLocalCert": state.local_tls.is_some(),
         "volume": initial_vol.volume,
         "muted": initial_vol.muted,
         "serverTimeMs": state.start_time.elapsed().as_millis() as u64,
@@ -921,6 +1161,21 @@ async fn handle_ws_client(
                                     bitrate: offer_bps,
                                     red: offer_red,
                                 } => {
+                                    if !state.allow_webrtc {
+                                        ws_audio_paused = false;
+                                        let reply = serde_json::json!({
+                                            "type": "webrtc_error",
+                                            "message": "WebRTC UDP disabled in USB mode",
+                                        });
+                                        if sink
+                                            .send(Message::Text(reply.to_string().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     teardown_webrtc(&mut webrtc_session).await;
                                     webrtc_red = offer_red.unwrap_or(true);
                                     let rtc_mode = if offer_mode
@@ -959,9 +1214,13 @@ async fn handle_ws_client(
                                         bitrate_bps: bps,
                                         red: webrtc_red,
                                     };
-                                    match start_webrtc_session(
+                                    let override_ips = state
+                                        .preferred_ip
+                                        .map(|ip| collect_host_ips(Some(ip)));
+                                    match start_webrtc_session_with_ips(
                                         &sdp,
                                         state.udp_port,
+                                        override_ips,
                                         rtc_mode,
                                         cfg,
                                         state.tx.subscribe(),
@@ -1224,6 +1483,12 @@ mod tests {
             start_time: Instant::now(),
             tailscale_url: None,
             udp_port: 0,
+            preferred_ip: None,
+            allow_webrtc: true,
+            usb_mode: false,
+            lan_mode: false,
+            local_https_url: None,
+            local_tls: None,
             volume_tx,
             client_stats: Arc::new(ClientStatsStore::default()),
             log_sink: None,

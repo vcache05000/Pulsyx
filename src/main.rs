@@ -36,11 +36,17 @@ fn main() -> Result<()> {
 fn run_headless(cli: Cli) -> Result<()> {
     let mut controller = StreamController::new()?;
     let mut settings = StreamSettings::from(&cli);
-    // In headless mode, handle HTTPS setup synchronously so the printed URL/QR reflects HTTPS.
-    let want_https = settings.prefer_https;
-    settings.prefer_https = false;
+    let is_lan_or_usb = matches!(
+        settings.bind.trim().to_ascii_lowercase().as_str(),
+        "wifi" | "lan" | "local" | "usb" | "iphone-usb"
+    );
+    // In headless Tailscale mode, handle HTTPS setup synchronously after start so the URL/QR reflects HTTPS.
+    let want_ts_https = settings.prefer_https && !is_lan_or_usb;
+    if want_ts_https {
+        settings.prefer_https = false;
+    }
     controller.start(settings)?;
-    if want_https {
+    if want_ts_https {
         let port = controller
             .snapshot()
             .local_addr
@@ -54,7 +60,7 @@ fn run_headless(cli: Cli) -> Result<()> {
 
     println!();
     println!(
-        "  Pulsyx v{} — Low-Latency Tailscale Audio (Headless)",
+        "  Pulsyx v{} — Low-Latency System Audio (Headless)",
         env!("CARGO_PKG_VERSION")
     );
     println!("  ------------------------------------------------");
@@ -69,8 +75,8 @@ fn run_headless(cli: Cli) -> Result<()> {
         println!("  Open on phone: {u}");
     }
     if snap.fell_back_to_localhost {
-        println!("  Note: Tailscale interface not detected; bound to 127.0.0.1.");
-        println!("        Connect Tailscale or pass --bind all to listen on LAN.");
+        println!("  Note: Target interface not detected; bound to 127.0.0.1.");
+        println!("        Connect Tailscale or pass --bind wifi / --bind usb / --bind all.");
     } else {
         println!(
             "  HTTPS tip    : run `tailscale serve --bg {}` for AudioWorklet mode",

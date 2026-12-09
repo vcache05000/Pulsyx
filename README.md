@@ -1,8 +1,6 @@
 # Pulsyx
 
-Pulsyx streams whatever your Windows PC is playing to a phone, tablet, or laptop browser on your Tailscale network, so you can listen on another device without installing an app on it.
-
-## Screenshots
+Stream your Windows PC's system audio to a phone, tablet, or laptop browser over **Local Wi-Fi / LAN**, **iPhone USB**, or **Tailscale**.
 
 <table>
   <thead>
@@ -25,49 +23,77 @@ Pulsyx streams whatever your Windows PC is playing to a phone, tablet, or laptop
 
 ## Quick start
 
-1. **Install Tailscale** on your Windows PC and on the device you want to listen on (phone, tablet, laptop): [tailscale.com/download](https://tailscale.com/download). Sign in to the same account on both.
-2. **Turn on HTTPS for your tailnet.** In the [Tailscale admin console → DNS](https://login.tailscale.com/admin/dns), enable **MagicDNS** and **HTTPS Certificates**. You only do this once. If you skip it, Pulsyx still works over plain HTTP via **WSTCP**, though Opus and **PulsyxUDP** (WebRTC UDP) require HTTPS.
-3. **Download `pulsyx.exe`** from the Releases page. It's a single file with nothing to install. If Windows SmartScreen warns about an unrecognized app, click **More info → Run anyway** (the binary isn't code-signed).
-4. **Run `pulsyx.exe`.** It starts streaming your PC's audio right away and shows a QR code. The first run can take up to 30 seconds while Tailscale issues an HTTPS certificate.
-5. **On your phone, scan the QR code** with the camera (or open the link shown under it), then tap **Listen**.
+Download **`pulsyx.exe`** from **Releases** and run it. *(If Windows SmartScreen warns, click **More info → Run anyway**.)*
 
-Play something on the PC and you should hear it on the phone, including with the screen locked. To pick a different output device, or to stop or restart the stream, use **Preferences** and the **Stop Stream** button in the PC app.
+| Mode | Best for |
+| --- | --- |
+| **Local Wi-Fi / LAN** | Home router, no Tailscale needed |
+| **iPhone USB** | Wired lossless, ultra-low latency |
+| **Tailscale** | Shared, public, or insecure networks | 
+
+### Local Wi-Fi / LAN
+
+1. Connect your PC (Ethernet or Wi-Fi) and your phone to the same router.
+2. In Pulsyx, go to **Preferences → Allowed Interfaces**, pick **Local Wi-Fi / LAN (HTTP + HTTPS)**, and click **Apply & Restart**.
+3. If your phone can't load the page, click **Allow Firewall** once (adds a Private `LocalSubnet`-only rule).
+4. **Local HTTPS (recommended - unlocks PulsyxUDP Rapid Audio):** click **HTTPS Cert**, scan the QR code in iPhone Safari to install the profile (**Settings → Profile Downloaded → Install**), then enable **Pulsyx Local CA** under **Settings → General → About → Certificate Trust Settings**, and open the `https://` link. *(One-time setup — the CA stays saved on your PC.)*
+5. **Plain HTTP (skip cert):** pick the `http://` link in the URL dropdown, scan the QR code, and tap **Listen** (`WSTCP`, ADPCM/PCM16).
+
+### iPhone USB
+
+1. **Install Apple Devices (one-time):** open the **Microsoft Store** on Windows, search **Apple Devices** (by **Apple Inc.**), and click **Install**. *(Skip if you already have **iTunes** installed.)*
+2. **Connect & trust:** plug your iPhone in via USB. If prompted **"Trust This Computer?"**, tap **Trust** and enter your passcode.
+3. **Turn on Personal Hotspot:** on iPhone, go to **Settings → Personal Hotspot** and enable **Allow Others to Join**.
+4. **Select USB mode:** in Pulsyx, go to **Preferences → Allowed Interfaces**, pick **iPhone USB (Wired · TCP)**, and click **Apply & Restart**.
+5. **Block USB internet (one-time):** click **Block USB Internet** and approve Windows UAC so your PC stays strictly on Ethernet/Wi-Fi and never uses iPhone cellular data. *(Use **Reset USB Adapter** in Preferences anytime to restore normal USB tethering.)*
+6. **Listen:** scan the QR code with your iPhone camera and tap **Listen** for lossless **PCM16** over the cable.
+
+### Tailscale
+
+1. Install **Tailscale** on your PC and phone ([tailscale.com/download](https://tailscale.com/download)) and sign in to the same account on both.
+2. In the [Tailscale admin console → DNS](https://login.tailscale.com/admin/dns), enable **MagicDNS** and **HTTPS Certificates** once. *(Plain HTTP via **WSTCP** works without it; Opus and **PulsyxUDP** require HTTPS.)*
+3. In Pulsyx, ensure **Preferences → Allowed Interfaces** is set to **Tailscale Only (Auto)**. *(First run can take up to 30s to issue a cert.)*
+4. Scan the QR code on your phone and tap **Listen**.
+
+> Audio keeps playing with your phone screen locked. Switch the captured Windows output in **Preferences → Playback Device** (supports Voicemeeter / virtual cables) and monitor latency or drops in **Stats**.
 
 ## Listening profiles
 
-On the web player, the **Listening Profile** buttons configure codec, channels, and adaptive buffer targets together. In **Audio Settings**, you can choose **PulsyxUDP** or **WSTCP** transport and, when **Opus** is selected, customize 64–256 kbps bitrate, 10/20 ms framing, and RED packet loss protection:
-
 | Profile | Codec | Channels | Buffer | Transport |
 | --- | --- | --- | --- | --- |
-| Studio (Lossless) | PCM16 | Stereo | Auto adaptive (40 ms min) | WSTCP |
-| Balanced (Daily, default) | Opus 128 kbps · 10 ms (64–256 kbps selectable; ADPCM fallback) | Stereo | Auto adaptive (0 ms NetEQ min) | PulsyxUDP (auto WSTCP fallback) |
-| Saver (Data saver) | Opus 64 kbps · 20 ms (ADPCM fallback) | Mono | Auto adaptive (100 ms min) | PulsyxUDP (auto WSTCP fallback) |
+| **Studio** *(Lossless)* | PCM16 | Stereo | Auto adaptive (40 ms min · 25 ms on USB) | WSTCP |
+| **Balanced** *(Default)* | Opus 128k · 10 ms *(ADPCM on HTTP)* | Stereo | Auto adaptive (0 ms NetEQ min) | PulsyxUDP *(WSTCP fallback)* |
+
+Open **Audio Settings** on the web player to switch **PulsyxUDP / WSTCP** or tune Opus (64–256 kbps, 10/20 ms frames, RED loss protection). *iPhone USB uses **Studio** automatically.*
 
 ## Local development
 
-You need Rust **1.88+** (the code uses `slice::as_chunks`). To build the Windows release binary, use the MSVC toolchain:
+Requires **Rust 1.88+**.
 
 ```powershell
-cargo build --release   # -> target\release\pulsyx.exe, no DLLs or WebView2 runtime needed
+# Windows native (MSVC) -> target\release\pulsyx.exe
+cargo build --release
 ```
 
-Or cross-compile `pulsyx.exe` from Linux / the dev container via `cargo-xwin`:
-
 ```bash
-./scripts/build_windows.sh   # -> dist/pulsyx.exe
-```
+# Cross-compile Windows exe from Linux -> dist/pulsyx.exe
+./scripts/build_windows.sh
 
-Tests and checks:
-
-```bash
+# Tests & checks
 cargo test
 cargo clippy --all-targets -- -D warnings
-cargo clippy --target x86_64-pc-windows-msvc -- -D warnings   # check the WASAPI code from Linux
+cargo clippy --target x86_64-pc-windows-msvc -- -D warnings
 cargo run -- --headless --test-tone --bind localhost --http-only
 ```
 
-The GUI snapshot test (`tests/gui_visual.rs`) needs a Vulkan driver. On a headless Linux box, install `mesa-vulkan-drivers` and run it with `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test`. `scripts/capture_ui.sh` regenerates the screenshots above.
+`tests/gui_visual.rs` needs a Vulkan driver. On headless Linux, install `mesa-vulkan-drivers` and run:
+
+```bash
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test
+```
+
+Run `scripts/capture_ui.sh` to regenerate the screenshots.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE). Bundled Inter and JetBrains Mono fonts use SIL OFL 1.1 (`assets/fonts/OFL.txt`).

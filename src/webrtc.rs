@@ -20,7 +20,7 @@ use crate::codec::{
     sanitize_opus_bitrate, sanitize_opus_frame_ms, ChannelMode, ClientEncoderState, CodecKind,
     GainSmoother, OpusStreamEncoder, PayloadType, RawAudioFrame, PACKET_MAGIC,
 };
-use crate::network::is_tailscale_ipv4;
+use crate::network::{is_iphone_usb_ipv4, is_tailscale_ipv4, is_virtual_adapter_name};
 use crate::server::{ClientStatsStore, ServerLogFn, VolumeState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,29 +51,42 @@ pub struct WebrtcOfferResult {
     pub task: JoinHandle<()>,
 }
 
-/// Gathers local IPv4 host addresses for ICE host candidates:
-/// Tailscale (`100.64.0.0/10`) first, then `preferred_ip`, private LAN IPv4s, and `127.0.0.1`.
+/// Gathers local IPv4 host addresses for ICE host candidates.
+/// If `preferred_ip` is a non-Tailscale IPv4 (e.g., local Wi-Fi LAN), it is ordered first;
+/// otherwise Tailscale (`100.64.0.0/10`) is ordered first, then LAN IPv4s, then `127.0.0.1`.
 pub fn collect_host_ips(preferred_ip: Option<IpAddr>) -> Vec<IpAddr> {
+    let mut preferred_first = None;
     let mut tailscale = Vec::new();
     let mut lan = Vec::new();
 
     if let Some(IpAddr::V4(v4)) = preferred_ip {
-        if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local() {
+        if !v4.is_unspecified() && !v4.is_loopback() && !v4.is_link_local() && !is_iphone_usb_ipv4(v4)
+        {
             if is_tailscale_ipv4(v4) {
                 tailscale.push(IpAddr::V4(v4));
             } else {
-                lan.push(IpAddr::V4(v4));
+                preferred_first = Some(IpAddr::V4(v4));
             }
         }
     }
 
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in ifaces {
+        for (name, ip) in ifaces {
+            if is_virtual_adapter_name(&name) {
+                continue;
+            }
             if let IpAddr::V4(v4) = ip {
-                if v4.is_unspecified() || v4.is_loopback() || v4.is_link_local() {
+                if v4.is_unspecified()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || is_iphone_usb_ipv4(v4)
+                {
                     continue;
                 }
                 let ip_addr = IpAddr::V4(v4);
+                if Some(ip_addr) == preferred_first {
+                    continue;
+                }
                 if is_tailscale_ipv4(v4) {
                     if !tailscale.contains(&ip_addr) {
                         tailscale.push(ip_addr);
@@ -85,7 +98,10 @@ pub fn collect_host_ips(preferred_ip: Option<IpAddr>) -> Vec<IpAddr> {
         }
     }
 
-    let mut out = Vec::with_capacity(tailscale.len() + lan.len() + 1);
+    let mut out = Vec::with_capacity(tailscale.len() + lan.len() + 2);
+    if let Some(p) = preferred_first {
+        out.push(p);
+    }
     out.extend(tailscale);
     out.extend(lan);
     let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);

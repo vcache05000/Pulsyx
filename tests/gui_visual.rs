@@ -6,8 +6,8 @@ use egui_kittest::Harness;
 
 use pulsyx::audio::{AudioDeviceInfo, AudioLevels};
 use pulsyx::controller::{StreamSettings, StreamSnapshot};
-use pulsyx::gui::{apply_hero_theme, GuiTab, HeroTheme, PulsyxGuiApp};
-use pulsyx::network::TailscaleInfo;
+use pulsyx::gui::{apply_hero_theme, install_hero_fonts, GuiTab, HeroTheme, PulsyxGuiApp};
+use pulsyx::network::{IphoneUsbInfo, LanInfo, TailscaleInfo};
 use pulsyx::server::{ClientTelemetry, VolumeState};
 
 fn sample_devices() -> Vec<AudioDeviceInfo> {
@@ -73,11 +73,16 @@ fn render_state_png(
         HeroTheme::light()
     };
 
+    let mut fonts_installed = false;
     let mut harness = Harness::builder()
         .with_size([780.0, 500.0])
         .with_pixels_per_point(1.0)
         .with_accessibility_check(false)
         .build_ui(move |ui| {
+            if !fonts_installed {
+                install_hero_fonts(ui.ctx());
+                fonts_installed = true;
+            }
             apply_hero_theme(ui.ctx(), theme);
             app.set_preview_levels(levels.0, levels.1, levels.2, levels.3);
             app.render_with_snapshot(ui, &snap);
@@ -117,6 +122,15 @@ fn render_pc_gui_visual_states() {
         ],
         primary_url: Some("https://gaming-pc.tailnet.ts.net".to_string()),
         tailscale: ts_connected.clone(),
+        usb: IphoneUsbInfo::default(),
+        usb_mode: false,
+        usb_configuring: false,
+        lan: LanInfo::default(),
+        lan_mode: false,
+        lan_https_enabled: false,
+        lan_https_url: None,
+        lan_setup_url: None,
+        lan_configuring: false,
         https_serve_enabled: true,
         https_busy: false,
         https_enabling: false,
@@ -206,6 +220,15 @@ fn render_pc_gui_visual_states() {
             urls: vec!["http://127.0.0.1:8765".to_string()],
             primary_url: Some("http://127.0.0.1:8765".to_string()),
             tailscale: TailscaleInfo::default(),
+            usb: IphoneUsbInfo::default(),
+            usb_mode: false,
+            usb_configuring: false,
+            lan: LanInfo::default(),
+            lan_mode: false,
+            lan_https_enabled: false,
+            lan_https_url: None,
+            lan_setup_url: None,
+            lan_configuring: false,
             https_serve_enabled: false,
             https_busy: false,
             https_enabling: false,
@@ -239,6 +262,15 @@ fn render_pc_gui_visual_states() {
             urls: vec!["http://127.0.0.1:8765".to_string()],
             primary_url: Some("http://127.0.0.1:8765".to_string()),
             tailscale: TailscaleInfo::default(),
+            usb: IphoneUsbInfo::default(),
+            usb_mode: false,
+            usb_configuring: false,
+            lan: LanInfo::default(),
+            lan_mode: false,
+            lan_https_enabled: false,
+            lan_https_url: None,
+            lan_setup_url: None,
+            lan_configuring: false,
             https_serve_enabled: false,
             https_busy: false,
             https_enabling: false,
