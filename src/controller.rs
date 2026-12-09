@@ -16,7 +16,9 @@ use tracing::{error, info};
 use crate::audio::{self, AudioLevels, AudioTelemetry, CaptureConfig};
 use crate::config::Cli;
 use crate::network::{self, TailscaleInfo};
-use crate::server::{self, AppState, ClientStatsStore, ClientTelemetry};
+use crate::server::{
+    self, AppState, ClientDiagnostics, ClientStatsStore, ClientTelemetry, ServerLogFn, VolumeState,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -119,6 +121,8 @@ pub struct StreamSnapshot {
     pub clients: usize,
     pub levels: AudioLevels,
     pub client_telemetry: Option<ClientTelemetry>,
+    pub client_diagnostics: Option<ClientDiagnostics>,
+    pub volume: VolumeState,
     pub uptime_secs: u64,
     pub last_error: Option<String>,
 }
@@ -147,6 +151,7 @@ pub struct StreamController {
     https_enabling: Arc<AtomicBool>,
     refreshing_tailscale: Arc<AtomicBool>,
     transitioning: Arc<AtomicBool>,
+    volume_tx: watch::Sender<VolumeState>,
     last_error: Arc<Mutex<Option<String>>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
 }
@@ -180,6 +185,7 @@ impl StreamController {
             .enable_all()
             .build()
             .context("failed to create Tokio runtime")?;
+        let (volume_tx, _volume_rx) = watch::channel(VolumeState::default());
         let controller = Self {
             runtime,
             active: Arc::new(Mutex::new(None)),
@@ -189,6 +195,7 @@ impl StreamController {
             https_enabling: Arc::new(AtomicBool::new(false)),
             refreshing_tailscale: Arc::new(AtomicBool::new(false)),
             transitioning: Arc::new(AtomicBool::new(false)),
+            volume_tx,
             last_error: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
         };
@@ -268,12 +275,32 @@ impl StreamController {
             .and_then(|g| g.as_ref().map(|s| s.settings.clone()))
     }
 
+    pub fn volume(&self) -> VolumeState {
+        *self.volume_tx.borrow()
+    }
+
+    pub fn set_volume(&self, volume: u8, muted: bool) {
+        let next = VolumeState {
+            volume: volume.min(100),
+            muted,
+        };
+        self.volume_tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     pub fn start(&mut self, settings: StreamSettings) -> Result<()> {
         let active = self.active.clone();
         let ts_lock = self.tailscale.clone();
         let https_enabled = self.https_serve_enabled.clone();
         let https_busy = self.https_busy.clone();
         let https_enabling = self.https_enabling.clone();
+        let volume_tx = self.volume_tx.clone();
         let last_err = self.last_error.clone();
         let logs = self.logs.clone();
 
@@ -285,6 +312,7 @@ impl StreamController {
             https_enabled,
             https_busy,
             https_enabling,
+            volume_tx,
             last_err,
             logs,
         ))
@@ -301,6 +329,7 @@ impl StreamController {
         let https_enabled = self.https_serve_enabled.clone();
         let https_busy = self.https_busy.clone();
         let https_enabling = self.https_enabling.clone();
+        let volume_tx = self.volume_tx.clone();
         let last_err = self.last_error.clone();
         let logs = self.logs.clone();
 
@@ -312,6 +341,7 @@ impl StreamController {
                 https_enabled,
                 https_busy,
                 https_enabling,
+                volume_tx,
                 last_err.clone(),
                 logs.clone(),
             )
@@ -451,6 +481,8 @@ impl StreamController {
                     clients: session.clients.load(Ordering::Relaxed),
                     levels: session.telemetry.snapshot(),
                     client_telemetry: session.client_stats.aggregate(),
+                    client_diagnostics: session.client_stats.diagnostics(),
+                    volume: *self.volume_tx.borrow(),
                     uptime_secs: session.started_at.elapsed().as_secs(),
                     last_error,
                 };
@@ -475,6 +507,8 @@ impl StreamController {
             clients: 0,
             levels: AudioLevels::default(),
             client_telemetry: None,
+            client_diagnostics: None,
+            volume: *self.volume_tx.borrow(),
             uptime_secs: 0,
             last_error,
         }
@@ -489,6 +523,7 @@ async fn start_session_async(
     https_enabled: Arc<AtomicBool>,
     https_busy: Arc<AtomicBool>,
     https_enabling: Arc<AtomicBool>,
+    volume_tx: watch::Sender<VolumeState>,
     last_err: Arc<Mutex<Option<String>>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
 ) -> Result<()> {
@@ -526,7 +561,7 @@ async fn start_session_async(
     let clients = Arc::new(AtomicUsize::new(0));
     let device_name = Arc::new(RwLock::new("Initializing audio...".to_string()));
     let telemetry = Arc::new(AudioTelemetry::default());
-    let (tx, _rx) = broadcast::channel(16);
+    let (tx, _rx) = broadcast::channel(128);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let capture_handle = audio::spawn_capture(
@@ -544,6 +579,18 @@ async fn start_session_async(
     );
 
     let client_stats = Arc::new(ClientStatsStore::default());
+    let logs_for_server = logs.clone();
+    let log_sink: ServerLogFn = Arc::new(move |is_warn, msg| {
+        push_log_entry(
+            &logs_for_server,
+            if is_warn {
+                LogLevel::Warn
+            } else {
+                LogLevel::Info
+            },
+            msg,
+        );
+    });
 
     let state = AppState {
         tx,
@@ -553,7 +600,10 @@ async fn start_session_async(
         frame_ms: settings.frame_ms,
         start_time: Instant::now(),
         tailscale_url,
+        udp_port: local_addr.port(),
+        volume_tx,
         client_stats: client_stats.clone(),
+        log_sink: Some(log_sink),
     };
 
     let mut server_tasks = Vec::new();

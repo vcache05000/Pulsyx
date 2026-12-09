@@ -42,7 +42,7 @@ function decodeAdpcmNibble(nibble, state) {
 class PulsyxProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.capacity = Math.ceil(sampleRate * 1.0);
+    this.capacity = Math.ceil(sampleRate * 2.0);
     this.ringL = new Float32Array(this.capacity);
     this.ringR = new Float32Array(this.capacity);
     this.readPos = 0;
@@ -50,12 +50,36 @@ class PulsyxProcessor extends AudioWorkletProcessor {
     this.writePos = 0;
     this.available = 0;
 
-    this.targetFrames = Math.round((50 / 1000) * sampleRate);
-    this.maxExcessFrames = Math.round((120 / 1000) * sampleRate);
+    this.adaptive = true;
+    this.minTargetMs = 40;
+    this.maxTargetMs = 400;
+    this.effectiveTargetMs = 40;
+    this.targetFrames = Math.round((this.effectiveTargetMs / 1000) * sampleRate);
     this.ewmaFill = this.targetFrames;
     this.rate = 1.0;
     this.priming = true;
     this.inSilence = false;
+
+    this.lastArrivalSec = -1;
+    this.jitterPeakMs = 0;
+    this.maxGapSinceTelemetryMs = 0;
+    this.lastUnderrunSec = -999;
+    this.recentUnderruns = 0;
+    this.underrunCooldownSec = 4.0;
+    this.wasSilentOnLastPacket = true;
+
+    this.plcLen = Math.max(128, Math.round(sampleRate * 0.010));
+    this.plcHistL = new Float32Array(this.plcLen);
+    this.plcHistR = new Float32Array(this.plcLen);
+    this.plcWritePos = 0;
+    this.plcValid = 0;
+    this.plcActive = false;
+    this.plcStartPos = 0;
+    this.plcPlayed = 0;
+    this.resumeBlendTotal = Math.max(32, Math.round(sampleRate * 0.002));
+    this.resumeBlendLeft = 0;
+    this.resumeFromL = 0;
+    this.resumeFromR = 0;
 
     this.fadeInSamples = Math.max(32, Math.round(sampleRate * 0.005));
     this.fadeInLeft = 0;
@@ -83,18 +107,56 @@ class PulsyxProcessor extends AudioWorkletProcessor {
         const right = msg.right || left;
         const count = left.length;
         if (count > 0) {
-          this.inSilence = false;
+          const fromBeforeSilence = !!msg.fromBeforeSilence;
+          if (!fromBeforeSilence) {
+            this.inSilence = false;
+          }
           if (count > this.scratchL.length) {
             this.scratchL = new Float32Array(count);
             this.scratchR = new Float32Array(count);
           }
           this.scratchL.set(left);
           this.scratchR.set(right);
-          this.pushSamples(count);
+          this.pushSamples(count, fromBeforeSilence);
         }
       } else if (msg && msg.type === 'config') {
-        const ms = Math.max(15, Math.min(300, Number(msg.targetLatencyMs) || 50));
-        this.targetFrames = Math.round((ms / 1000) * sampleRate);
+        if (typeof msg.adaptive === 'boolean') {
+          this.adaptive = msg.adaptive;
+        }
+        const rawFloor = msg.minTargetMs !== undefined ? msg.minTargetMs : msg.targetLatencyMs;
+        if (rawFloor !== undefined) {
+          this.minTargetMs = Math.max(15, Math.min(400, Number(rawFloor) || 40));
+        }
+        if (msg.maxTargetMs !== undefined) {
+          this.maxTargetMs = Math.max(
+            this.minTargetMs,
+            Math.min(600, Number(msg.maxTargetMs) || 400)
+          );
+        } else {
+          this.maxTargetMs = Math.max(this.minTargetMs, this.maxTargetMs);
+        }
+        if (!this.adaptive) {
+          this.effectiveTargetMs = this.minTargetMs;
+        } else {
+          this.effectiveTargetMs = Math.max(
+            this.minTargetMs,
+            Math.min(this.maxTargetMs, this.effectiveTargetMs)
+          );
+        }
+        this.targetFrames = Math.round((this.effectiveTargetMs / 1000) * sampleRate);
+      } else if (msg && msg.type === 'network_hint') {
+        if (this.adaptive) {
+          const bump = Math.max(
+            this.minTargetMs,
+            Math.min(this.maxTargetMs, Number(msg.floorBumpMs) || 70)
+          );
+          if (bump > this.effectiveTargetMs) {
+            this.effectiveTargetMs = bump;
+            this.targetFrames = Math.round((this.effectiveTargetMs / 1000) * sampleRate);
+          }
+          const nowSec = typeof currentTime === 'number' ? currentTime : 0;
+          this.lastUnderrunSec = Math.max(this.lastUnderrunSec, nowSec - 2.0);
+        }
       } else if (msg && msg.type === 'reset') {
         this.resetBuffer();
       }
@@ -109,7 +171,22 @@ class PulsyxProcessor extends AudioWorkletProcessor {
     this.priming = true;
     this.inSilence = false;
     this.rate = 1.0;
+    this.effectiveTargetMs = this.minTargetMs;
+    this.targetFrames = Math.round((this.effectiveTargetMs / 1000) * sampleRate);
     this.ewmaFill = this.targetFrames;
+    this.lastArrivalSec = -1;
+    this.jitterPeakMs = 0;
+    this.maxGapSinceTelemetryMs = 0;
+    this.lastUnderrunSec = -999;
+    this.recentUnderruns = 0;
+    this.underrunCooldownSec = 4.0;
+    this.wasSilentOnLastPacket = true;
+    this.plcWritePos = 0;
+    this.plcValid = 0;
+    this.plcActive = false;
+    this.plcStartPos = 0;
+    this.plcPlayed = 0;
+    this.resumeBlendLeft = 0;
     this.fadeInLeft = 0;
     this.xfadeTotal = 0;
     this.xfadeLeft = 0;
@@ -119,8 +196,54 @@ class PulsyxProcessor extends AudioWorkletProcessor {
     this.overflows = 0;
   }
 
-  pushSamples(count) {
+  pushSamples(count, fromBeforeSilence = false) {
     if (count <= 0) return;
+
+    if (!fromBeforeSilence) {
+      const nowSec = typeof currentTime === 'number' ? currentTime : 0;
+      const pktMs = (count / sampleRate) * 1000;
+      if (!this.wasSilentOnLastPacket && this.lastArrivalSec >= 0) {
+        const deltaMs = Math.max(0, (nowSec - this.lastArrivalSec) * 1000);
+        const delaySpikeMs = Math.max(0, deltaMs - pktMs);
+        if (deltaMs > this.maxGapSinceTelemetryMs) {
+          this.maxGapSinceTelemetryMs = deltaMs;
+        }
+        const maxJitter = Math.max(40, this.maxTargetMs - this.minTargetMs);
+        if (delaySpikeMs > this.jitterPeakMs) {
+          const stepped = Math.min(delaySpikeMs, this.jitterPeakMs + 60);
+          this.jitterPeakMs = Math.min(maxJitter, this.jitterPeakMs * 0.45 + stepped * 0.55);
+        } else {
+          this.jitterPeakMs = Math.max(0, this.jitterPeakMs - (pktMs / 1000) * 14.0);
+        }
+      }
+      this.lastArrivalSec = nowSec;
+      this.wasSilentOnLastPacket = false;
+
+      if (this.adaptive) {
+        const desired = Math.min(
+          this.maxTargetMs,
+          Math.max(this.minTargetMs, this.minTargetMs + this.jitterPeakMs * 1.25)
+        );
+        if (desired > this.effectiveTargetMs) {
+          this.effectiveTargetMs = this.effectiveTargetMs * 0.65 + desired * 0.35;
+        } else {
+          const cleanSec = nowSec - this.lastUnderrunSec;
+          if (cleanSec >= this.underrunCooldownSec) {
+            if (cleanSec >= 30.0) {
+              this.recentUnderruns = 0;
+              this.underrunCooldownSec = 4.0;
+            }
+            const decayPerSec = cleanSec >= 30.0 ? 12.0 : 5.0;
+            this.effectiveTargetMs = Math.max(
+              desired,
+              this.effectiveTargetMs - (pktMs / 1000) * decayPerSec
+            );
+          }
+        }
+        this.targetFrames = Math.round((this.effectiveTargetMs / 1000) * sampleRate);
+      }
+    }
+
     const cap = this.capacity;
     if (this.available + count > cap) {
       const drop = this.available + count - cap;
@@ -137,7 +260,10 @@ class PulsyxProcessor extends AudioWorkletProcessor {
     }
     this.available += count;
 
-    if (!this.priming && this.available > this.targetFrames + this.maxExcessFrames) {
+    const dynamicExcess = Math.round(
+      (Math.max(160, this.effectiveTargetMs * 1.5) / 1000) * sampleRate
+    );
+    if (!this.priming && this.available > this.targetFrames + dynamicExcess) {
       const maxSafe = Math.floor((this.available - 2) / Math.max(1.0, this.rate));
       const xfadeLen = Math.max(0, Math.min(240, maxSafe, this.xfadeL.length));
       let xPos = this.readFrac;
@@ -153,7 +279,11 @@ class PulsyxProcessor extends AudioWorkletProcessor {
       this.xfadeTotal = xfadeLen;
       this.xfadeLeft = xfadeLen;
 
-      const jump = this.available - this.targetFrames;
+      const landTarget = Math.min(
+        this.available,
+        this.targetFrames + Math.round(0.015 * sampleRate)
+      );
+      const jump = this.available - landTarget;
       this.readPos = (this.readPos + jump) % cap;
       this.available -= jump;
       this.readFrac = 0.0;
@@ -174,6 +304,10 @@ class PulsyxProcessor extends AudioWorkletProcessor {
 
     if (payloadType === PAYLOAD_SILENCE) {
       this.inSilence = true;
+      this.wasSilentOnLastPacket = true;
+      this.lastArrivalSec = -1;
+      this.plcActive = false;
+      this.plcPlayed = 0;
       return;
     }
 
@@ -267,7 +401,24 @@ class PulsyxProcessor extends AudioWorkletProcessor {
     const frames = outL.length;
 
     if (this.priming) {
-      if (this.available >= this.targetFrames && !this.inSilence) {
+      const minFrames = Math.round((this.minTargetMs / 1000) * sampleRate);
+      const reprimeFrames = Math.min(
+        this.targetFrames,
+        Math.round(0.14 * sampleRate),
+        Math.max(
+          minFrames,
+          Math.round(0.03 * sampleRate),
+          Math.round(this.targetFrames * 0.6)
+        )
+      );
+      if (this.available >= reprimeFrames && !this.inSilence) {
+        const maxPrimeAvail = Math.max(reprimeFrames, this.targetFrames + Math.round(0.030 * sampleRate));
+        if (this.available > maxPrimeAvail) {
+          const keepFrames = Math.max(reprimeFrames, this.targetFrames);
+          const skip = this.available - keepFrames;
+          this.readPos = (this.readPos + skip) % this.capacity;
+          this.available -= skip;
+        }
         this.priming = false;
         this.ewmaFill = this.available;
         this.readFrac = 0.0;
@@ -285,22 +436,70 @@ class PulsyxProcessor extends AudioWorkletProcessor {
       }
     }
 
-    // Smooth EWMA buffer fill for gentle clock-drift compensation
+    // Two-zone EWMA buffer controller: imperceptible ±0.8% near target, smooth +2.5% / -1.5% on bursts/refills
     const effectiveAvail = Math.max(0, this.available - this.readFrac);
     this.ewmaFill = this.ewmaFill * 0.98 + effectiveAvail * 0.02;
     const errorFrames = this.ewmaFill - this.targetFrames;
-    const targetRate = 1.0 + Math.max(-0.008, Math.min(0.008, errorFrames * 0.00001));
+    const deadband = this.targetFrames * 0.35;
+    let targetRate;
+    if (Math.abs(errorFrames) <= deadband) {
+      targetRate = 1.0 + Math.max(-0.008, Math.min(0.008, errorFrames * 0.00001));
+    } else if (errorFrames > 0) {
+      targetRate = 1.0 + Math.min(0.025, errorFrames * 0.000018);
+    } else {
+      targetRate = 1.0 - Math.min(0.015, (-errorFrames) * 0.000012);
+    }
     this.rate = this.rate * 0.9 + targetRate * 0.1;
 
     const cap = this.capacity;
     const needed = Math.ceil(this.readFrac + frames * this.rate) + 2;
 
     if (this.available < needed) {
-      // Underrun or silence transition: ramp cleanly to zero
+      if (!this.inSilence && this.plcValid >= frames && this.plcPlayed < this.plcLen) {
+        // Micro-PLC (~10 ms): tapered continuation of recent waveform cycle instead of hard blackout
+        if (!this.plcActive) {
+          this.plcActive = true;
+          this.plcStartPos = (this.plcWritePos - this.plcValid + this.plcLen) % this.plcLen;
+          this.plcPlayed = 0;
+        }
+        for (let i = 0; i < frames; i++) {
+          const pIdx = (this.plcStartPos + this.plcPlayed + i) % this.plcLen;
+          const progress = Math.min(1, (this.plcPlayed + i) / this.plcLen);
+          const env = 0.5 * (1 + Math.cos(Math.PI * progress));
+          const sL = this.plcHistL[pIdx] * env;
+          const sR = this.plcHistR[pIdx] * env;
+          outL[i] = sL;
+          outR[i] = sR;
+          this.lastL = sL;
+          this.lastR = sR;
+        }
+        this.plcPlayed += frames;
+        this.emitTelemetry(outL, outR);
+        return true;
+      }
+
       if (!this.inSilence) {
         this.underruns++;
+        const nowSec = typeof currentTime === 'number' ? currentTime : 0;
+        if (nowSec - this.lastUnderrunSec <= 30.0) {
+          this.recentUnderruns = Math.min(6, this.recentUnderruns + 1);
+        } else {
+          this.recentUnderruns = 1;
+        }
+        this.lastUnderrunSec = nowSec;
+        this.underrunCooldownSec = Math.min(20.0, 4.0 + (this.recentUnderruns - 1) * 4.0);
+        if (this.adaptive) {
+          const bump = Math.min(50, Math.max(15, this.effectiveTargetMs * 0.25));
+          this.effectiveTargetMs = Math.min(
+            this.maxTargetMs,
+            Math.max(this.minTargetMs, this.effectiveTargetMs + bump)
+          );
+          this.targetFrames = Math.round((this.effectiveTargetMs / 1000) * sampleRate);
+        }
       }
       this.priming = true;
+      this.plcActive = false;
+      this.plcPlayed = 0;
       this.readFrac = 0.0;
       this.xfadeLeft = 0;
       this.fadeInLeft = 0;
@@ -312,6 +511,14 @@ class PulsyxProcessor extends AudioWorkletProcessor {
       }
       this.emitTelemetry(outL, outR);
       return true;
+    }
+
+    if (this.plcActive) {
+      this.plcActive = false;
+      this.plcPlayed = 0;
+      this.resumeFromL = this.lastL;
+      this.resumeFromR = this.lastR;
+      this.resumeBlendLeft = this.resumeBlendTotal;
     }
 
     let pos = this.readFrac;
@@ -332,6 +539,13 @@ class PulsyxProcessor extends AudioWorkletProcessor {
         this.xfadeLeft--;
       }
 
+      if (this.resumeBlendLeft > 0) {
+        const alpha = (this.resumeBlendTotal - this.resumeBlendLeft + 1) / this.resumeBlendTotal;
+        sL = this.resumeFromL * (1 - alpha) + sL * alpha;
+        sR = this.resumeFromR * (1 - alpha) + sR * alpha;
+        this.resumeBlendLeft--;
+      }
+
       if (this.fadeInLeft > 0) {
         const gain = (this.fadeInSamples - this.fadeInLeft + 1) / this.fadeInSamples;
         sL *= gain;
@@ -343,6 +557,10 @@ class PulsyxProcessor extends AudioWorkletProcessor {
       outR[i] = sR;
       this.lastL = sL;
       this.lastR = sR;
+      this.plcHistL[this.plcWritePos] = sL;
+      this.plcHistR[this.plcWritePos] = sR;
+      this.plcWritePos = (this.plcWritePos + 1) % this.plcLen;
+      if (this.plcValid < this.plcLen) this.plcValid++;
       pos += this.rate;
     }
 
@@ -371,11 +589,18 @@ class PulsyxProcessor extends AudioWorkletProcessor {
       this.waveBuf[i] = (outL[idx] + outR[idx]) * 0.5;
     }
 
+    const maxGap = Math.round(this.maxGapSinceTelemetryMs);
+    this.maxGapSinceTelemetryMs = 0;
+
     this.port.postMessage({
       type: 'telemetry',
       bufferMs: (Math.max(0, this.available - this.readFrac) / sampleRate) * 1000,
       underruns: this.underruns,
       overflows: this.overflows,
+      effectiveTargetMs: Math.round(this.effectiveTargetMs),
+      jitterPeakMs: Math.round(this.jitterPeakMs),
+      maxArrivalGapMs: maxGap,
+      adaptive: this.adaptive,
       rmsL: Math.sqrt(sumL / outL.length),
       rmsR: Math.sqrt(sumR / outR.length),
       waveform: Array.from(this.waveBuf),

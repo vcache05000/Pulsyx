@@ -8,7 +8,7 @@ use pulsyx::audio::{AudioDeviceInfo, AudioLevels};
 use pulsyx::controller::{StreamSettings, StreamSnapshot};
 use pulsyx::gui::{apply_hero_theme, GuiTab, HeroTheme, PulsyxGuiApp};
 use pulsyx::network::TailscaleInfo;
-use pulsyx::server::ClientTelemetry;
+use pulsyx::server::{ClientTelemetry, VolumeState};
 
 fn sample_devices() -> Vec<AudioDeviceInfo> {
     vec![
@@ -134,6 +134,7 @@ fn render_pc_gui_visual_states() {
             peak_r: 0.55,
             is_silent: false,
             frames_sent: 1240,
+            peak_capture_gap_ms: 0,
         },
         client_telemetry: Some(ClientTelemetry {
             latency_ms: 52,
@@ -142,6 +143,11 @@ fn render_pc_gui_visual_states() {
             bitrate_kbps: 128,
             drops: 0,
         }),
+        client_diagnostics: None,
+        volume: VolumeState {
+            volume: 85,
+            muted: false,
+        },
         uptime_secs: 42,
         last_error: None,
     };
@@ -212,6 +218,8 @@ fn render_pc_gui_visual_states() {
             clients: 0,
             levels: AudioLevels::default(),
             client_telemetry: None,
+            client_diagnostics: None,
+            volume: VolumeState::default(),
             uptime_secs: 15,
             last_error: Some("Tailscale is not running; bound to localhost.".to_string()),
         },
@@ -243,6 +251,8 @@ fn render_pc_gui_visual_states() {
             clients: 0,
             levels: AudioLevels::default(),
             client_telemetry: None,
+            client_diagnostics: None,
+            volume: VolumeState::default(),
             uptime_secs: 5,
             last_error: None,
         },

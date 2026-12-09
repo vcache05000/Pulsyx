@@ -444,6 +444,10 @@ input:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+.vol-val.is-muted {
+  color: var(--accent-fg);
+}
+
 .volume-row {
   display: flex;
   align-items: center;
@@ -651,6 +655,10 @@ input:focus-visible {
   gap: 8px;
 }
 
+.sheet-group.is-dimmed {
+  opacity: 0.55;
+}
+
 .sheet-group label {
   font-size: 0.8125rem;
   font-weight: 600;
@@ -686,6 +694,10 @@ input:focus-visible {
 
 .seg-3 {
   grid-template-columns: repeat(3, 1fr);
+}
+
+.seg-4 {
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .seg-btn {

@@ -12,7 +12,8 @@
     // Keep build output and the crate cache in Docker volumes instead of the
     // bind-mounted workspace. This makes builds much faster on Windows.
     "source=${localWorkspaceFolderBasename}-target,target=${containerWorkspaceFolder}/target,type=volume",
-    "source=cargo-registry,target=/usr/local/cargo/registry,type=volume"
+    "source=cargo-registry,target=/usr/local/cargo/registry,type=volume",
+    "source=cargo-xwin-cache,target=/home/vscode/.cache/cargo-xwin,type=volume"
   ],
 
   // Needed for debugging with LLDB
@@ -20,7 +21,7 @@
   "securityOpt": ["seccomp=unconfined"],
 
   // Named volumes are created root-owned, so hand them to the vscode user, and install headless UI snapshot tools
-  "postCreateCommand": "sudo chown -R vscode:vscode ${containerWorkspaceFolder}/target /usr/local/cargo/registry && sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers chromium fonts-dejavu-core nodejs npm && rustc --version && cargo --version",
+  "postCreateCommand": "sudo chown -R vscode:vscode ${containerWorkspaceFolder}/target /usr/local/cargo/registry /home/vscode/.cache && sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers chromium fonts-dejavu-core nodejs npm clang lld llvm && rustup target add x86_64-pc-windows-msvc && (command -v cargo-xwin >/dev/null || cargo install --locked cargo-xwin) && rustc --version && cargo --version",
 
   "customizations": {
     "vscode": {

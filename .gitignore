@@ -1,4 +1,5 @@
 /target
+/dist
 /screenshots/*
 !/screenshots/pc_broadcast.png
 !/screenshots/web_mobile.png

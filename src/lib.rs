@@ -5,3 +5,4 @@ pub mod controller;
 pub mod gui;
 pub mod network;
 pub mod server;
+pub mod webrtc;

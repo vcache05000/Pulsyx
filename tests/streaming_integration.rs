@@ -11,9 +11,14 @@ use tokio_tungstenite::tungstenite::Message;
 
 use pulsyx::audio::{self, AudioTelemetry, CaptureConfig};
 use pulsyx::codec::{decode_packet, ChannelMode, PayloadType};
-use pulsyx::server::{self, AppState, ClientStatsStore};
+use pulsyx::server::{self, AppState, ClientStatsStore, VolumeState};
 
-async fn spawn_test_server() -> (SocketAddr, watch::Sender<bool>, Arc<ClientStatsStore>) {
+async fn spawn_test_server() -> (
+    SocketAddr,
+    watch::Sender<bool>,
+    Arc<ClientStatsStore>,
+    watch::Sender<VolumeState>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -37,6 +42,7 @@ async fn spawn_test_server() -> (SocketAddr, watch::Sender<bool>, Arc<ClientStat
     );
 
     let client_stats = Arc::new(ClientStatsStore::default());
+    let (volume_tx, _volume_rx) = watch::channel(VolumeState::default());
     let state = AppState {
         tx,
         clients: Arc::new(AtomicUsize::new(0)),
@@ -45,7 +51,10 @@ async fn spawn_test_server() -> (SocketAddr, watch::Sender<bool>, Arc<ClientStat
         frame_ms: 10,
         start_time: Instant::now(),
         tailscale_url: None,
+        udp_port: 0,
+        volume_tx: volume_tx.clone(),
         client_stats: client_stats.clone(),
+        log_sink: None,
     };
 
     let mut sig_rx = shutdown_rx;
@@ -60,7 +69,7 @@ async fn spawn_test_server() -> (SocketAddr, watch::Sender<bool>, Arc<ClientStat
         .await;
     });
 
-    (addr, shutdown_tx, client_stats)
+    (addr, shutdown_tx, client_stats, volume_tx)
 }
 
 async fn http_get(addr: SocketAddr, path: &str) -> (String, String) {
@@ -75,7 +84,7 @@ async fn http_get(addr: SocketAddr, path: &str) -> (String, String) {
 
 #[tokio::test]
 async fn static_assets_and_api_info() {
-    let (addr, shutdown, _stats) = spawn_test_server().await;
+    let (addr, shutdown, _stats, _vol_tx) = spawn_test_server().await;
 
     let (head, body) = http_get(addr, "/").await;
     assert!(head.starts_with("HTTP/1.1 200 OK"));
@@ -111,7 +120,7 @@ async fn static_assets_and_api_info() {
 
 #[tokio::test]
 async fn websocket_streaming_and_live_codec_switch() {
-    let (addr, shutdown, client_stats) = spawn_test_server().await;
+    let (addr, shutdown, client_stats, volume_tx) = spawn_test_server().await;
     let url = format!("ws://{addr}/ws?codec=pcm16&channels=2");
     let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
 
@@ -124,6 +133,8 @@ async fn websocket_streaming_and_live_codec_switch() {
     let hello_json: serde_json::Value = serde_json::from_str(hello_msg.to_text().unwrap()).unwrap();
     assert_eq!(hello_json["type"], "hello");
     assert_eq!(hello_json["sampleRate"], 48000);
+    assert_eq!(hello_json["volume"], 100);
+    assert_eq!(hello_json["muted"], false);
 
     // Send ping and wait for pong + at least one PCM16 stereo binary frame
     ws.send(Message::Text(r#"{"type":"ping","t":123.5}"#.into()))
@@ -258,6 +269,50 @@ async fn websocket_streaming_and_live_codec_switch() {
     assert_eq!(agg.buffer_ms, 40);
     assert_eq!(agg.bitrate_kbps, 128);
     assert_eq!(agg.drops, 1);
+
+    // Test bidirectional volume sync (client -> host and host -> client)
+    ws.send(Message::Text(
+        r#"{"type":"volume","volume":60,"muted":false}"#.into(),
+    ))
+    .await
+    .unwrap();
+    let mut synced = false;
+    for _ in 0..20 {
+        if *volume_tx.borrow()
+            == (VolumeState {
+                volume: 60,
+                muted: false,
+            })
+        {
+            synced = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(synced, "client volume message should update shared host VolumeState");
+
+    let _ = volume_tx.send(VolumeState {
+        volume: 40,
+        muted: true,
+    });
+    let mut got_host_vol = false;
+    for _ in 0..20 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(txt) = msg {
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            if v["type"] == "volume" {
+                assert_eq!(v["volume"], 40);
+                assert_eq!(v["muted"], true);
+                got_host_vol = true;
+                break;
+            }
+        }
+    }
+    assert!(got_host_vol, "host volume update should broadcast to connected WS client");
 
     let _ = ws.close(None).await;
     for _ in 0..20 {

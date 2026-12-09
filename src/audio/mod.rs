@@ -35,6 +35,7 @@ pub struct SilenceDetector {
     heartbeat_interval_frames: u32,
     silent_frames: u32,
     since_heartbeat: u32,
+    in_silence: bool,
 }
 
 impl SilenceDetector {
@@ -48,6 +49,7 @@ impl SilenceDetector {
             heartbeat_interval_frames,
             silent_frames: 0,
             since_heartbeat: 0,
+            in_silence: false,
         }
     }
 
@@ -62,12 +64,19 @@ impl SilenceDetector {
         if !is_quiet {
             self.silent_frames = 0;
             self.since_heartbeat = 0;
+            self.in_silence = false;
             return Some(false);
         }
 
         self.silent_frames = self.silent_frames.saturating_add(1);
         if self.silent_frames <= self.holdover_frames {
             return Some(false);
+        }
+
+        if !self.in_silence {
+            self.in_silence = true;
+            self.since_heartbeat = 0;
+            return Some(true);
         }
 
         self.since_heartbeat = self.since_heartbeat.saturating_add(1);
@@ -83,6 +92,12 @@ impl SilenceDetector {
     pub fn tick_idle(&mut self) -> bool {
         if !self.enabled {
             return false;
+        }
+        if !self.in_silence {
+            self.in_silence = true;
+            self.silent_frames = self.holdover_frames.saturating_add(1);
+            self.since_heartbeat = 0;
+            return true;
         }
         self.silent_frames = self.silent_frames.saturating_add(1);
         self.since_heartbeat = self.since_heartbeat.saturating_add(1);
@@ -118,6 +133,7 @@ pub struct AudioLevels {
     pub peak_r: f32,
     pub is_silent: bool,
     pub frames_sent: u64,
+    pub peak_capture_gap_ms: u32,
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +144,7 @@ pub struct AudioTelemetry {
     peak_r: AtomicU32,
     is_silent: AtomicBool,
     frames_sent: AtomicU64,
+    peak_capture_gap_ms: AtomicU32,
 }
 
 impl AudioTelemetry {
@@ -169,6 +186,10 @@ impl AudioTelemetry {
         self.frames_sent.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_capture_gap_ms(&self, gap_ms: u32) {
+        self.peak_capture_gap_ms.fetch_max(gap_ms, Ordering::Relaxed);
+    }
+
     pub fn mark_silent(&self) {
         self.rms_l.store(0.0f32.to_bits(), Ordering::Relaxed);
         self.rms_r.store(0.0f32.to_bits(), Ordering::Relaxed);
@@ -181,6 +202,7 @@ impl AudioTelemetry {
         self.mark_silent();
         self.is_silent.store(false, Ordering::Relaxed);
         self.frames_sent.store(0, Ordering::Relaxed);
+        self.peak_capture_gap_ms.store(0, Ordering::Relaxed);
     }
 
     pub fn snapshot(&self) -> AudioLevels {
@@ -191,6 +213,7 @@ impl AudioTelemetry {
             peak_r: f32::from_bits(self.peak_r.load(Ordering::Relaxed)),
             is_silent: self.is_silent.load(Ordering::Relaxed),
             frames_sent: self.frames_sent.load(Ordering::Relaxed),
+            peak_capture_gap_ms: self.peak_capture_gap_ms.load(Ordering::Relaxed),
         }
     }
 }
@@ -235,6 +258,8 @@ mod tests {
         for _ in 0..30 {
             assert_eq!(det.observe(&quiet), Some(false));
         }
+        // First post-holdover frame emits silence immediately so the client doesn't underrun
+        assert_eq!(det.observe(&quiet), Some(true));
         // Next 19 frames are suppressed, 20th emits silence heartbeat
         for _ in 0..19 {
             assert_eq!(det.observe(&quiet), None);
@@ -245,13 +270,34 @@ mod tests {
     }
 
     #[test]
+    fn silence_detector_tick_idle_emits_immediately_on_transition() {
+        let mut det = SilenceDetector::new(true, 10);
+        let loud = vec![1000i16; 960];
+
+        assert_eq!(det.observe(&loud), Some(false));
+        // First idle tick transitions to silence immediately
+        assert!(det.tick_idle());
+        // Next 19 ticks are suppressed, 20th emits heartbeat
+        for _ in 0..19 {
+            assert!(!det.tick_idle());
+        }
+        assert!(det.tick_idle());
+        // Loud audio clears in_silence so a subsequent idle transition emits immediately again
+        assert_eq!(det.observe(&loud), Some(false));
+        assert!(det.tick_idle());
+    }
+
+    #[test]
     fn audio_telemetry_tracks_levels_and_silence() {
         let tel = AudioTelemetry::default();
         let samples = vec![16384i16, -8192i16, 16384i16, -8192i16];
         tel.update_from_stereo_i16(&samples);
+        tel.record_capture_gap_ms(14);
+        tel.record_capture_gap_ms(9);
         let snap = tel.snapshot();
         assert!(!snap.is_silent);
         assert_eq!(snap.frames_sent, 1);
+        assert_eq!(snap.peak_capture_gap_ms, 14);
         assert!((snap.peak_l - 0.5).abs() < 0.01);
         assert!((snap.peak_r - 0.25).abs() < 0.01);
 

@@ -300,10 +300,18 @@ fn build_app_icon() -> egui::IconData {
     }
 }
 
+fn default_volume_percent() -> u8 {
+    100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedGuiConfig {
     dark_mode: bool,
+    #[serde(default = "default_volume_percent")]
+    volume: u8,
+    #[serde(default)]
+    muted: bool,
     settings: StreamSettings,
 }
 
@@ -311,6 +319,8 @@ impl Default for PersistedGuiConfig {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            volume: 100,
+            muted: false,
             settings: StreamSettings::default(),
         }
     }
@@ -466,6 +476,7 @@ impl PulsyxGuiApp {
         let mut dark_mode = true;
         if let Some(saved) = load_persisted_config() {
             dark_mode = saved.dark_mode;
+            controller.set_volume(saved.volume.min(100), saved.muted);
             let mut merged = saved.settings;
             if cli.bind != "auto" {
                 merged.bind = cli.bind.clone();
@@ -532,8 +543,11 @@ impl PulsyxGuiApp {
 
     fn persist_now(&self) {
         if self.persist_enabled {
+            let vol = self.controller.volume();
             save_persisted_config(&PersistedGuiConfig {
                 dark_mode: self.dark_mode,
+                volume: vol.volume,
+                muted: vol.muted,
                 settings: self.draft.clone(),
             });
         }
@@ -744,7 +758,7 @@ impl PulsyxGuiApp {
                 }
             }
 
-            // Bottom-pinned theme toggle with icon and clear clickable surface
+            // Bottom-pinned theme toggle + Volume & Mute control
             ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                 let (theme_lbl, theme_icon) = if self.dark_mode {
                     ("Light Mode", RailIcon::Sun)
@@ -793,6 +807,214 @@ impl PulsyxGuiApp {
                     egui::FontId::proportional(12.5),
                     t.rail_fg,
                 );
+
+                ui.add_space(10.0);
+
+                // Volume Control Section (above theme toggle)
+                let vol = snap.volume;
+                let (ctrl_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(rail_w, 28.0), egui::Sense::hover());
+                let mute_rect =
+                    egui::Rect::from_min_size(ctrl_rect.min, egui::vec2(28.0, 28.0));
+                let mute_id = ui.scope_id().with("rail_mute_btn");
+                let mute_resp = ui
+                    .interact(mute_rect, mute_id, egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if vol.muted { "Unmute audio" } else { "Mute audio" });
+                mute_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        if vol.muted { "Unmute" } else { "Mute" },
+                    )
+                });
+                if mute_resp.clicked() {
+                    self.controller.set_volume(vol.volume, !vol.muted);
+                    self.persist_now();
+                }
+
+                let mute_bg = if vol.muted {
+                    egui::Color32::from_rgb(52, 22, 18)
+                } else if mute_resp.hovered() {
+                    t.rail_surface_hover
+                } else {
+                    t.rail_surface
+                };
+                let mute_stroke = if vol.muted {
+                    egui::Stroke::new(1.0, t.accent)
+                } else {
+                    egui::Stroke::new(1.0, t.rail_border)
+                };
+                ui.painter().rect_filled(mute_rect, 4.0, mute_bg);
+                ui.painter()
+                    .rect_stroke(mute_rect, 4.0, mute_stroke, egui::StrokeKind::Inside);
+                if mute_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        mute_rect.expand(1.0),
+                        5.0,
+                        egui::Stroke::new(2.0, t.rail_accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                draw_speaker_icon(
+                    ui.painter(),
+                    mute_rect.center(),
+                    vol.muted,
+                    if vol.muted { t.rail_accent } else { t.rail_fg },
+                );
+
+                let slider_rect = egui::Rect::from_min_max(
+                    egui::pos2(mute_rect.right() + 8.0, ctrl_rect.top()),
+                    egui::pos2(ctrl_rect.right(), ctrl_rect.bottom()),
+                );
+                let slider_id = ui.scope_id().with("rail_volume_slider");
+                let slider_resp = ui
+                    .interact(slider_rect, slider_id, egui::Sense::click_and_drag())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Stream volume (synced with listeners)");
+                slider_resp.widget_info(|| {
+                    egui::WidgetInfo::slider(true, vol.volume as f64, "Volume")
+                });
+
+                let pad = 6.0_f32;
+                let track_left = slider_rect.left() + pad;
+                let track_right = (slider_rect.right() - pad).max(track_left + 1.0);
+                let track_w = track_right - track_left;
+
+                let mut changed_persist = false;
+                let mut next_vol = vol.volume;
+                let mut next_muted = vol.muted;
+                if slider_resp.dragged() || slider_resp.clicked() {
+                    if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                        let frac = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+                        next_vol = (frac * 100.0).round() as u8;
+                        if next_muted && next_vol > 0 {
+                            next_muted = false;
+                        }
+                    }
+                }
+                if slider_resp.drag_stopped() || slider_resp.clicked() {
+                    changed_persist = true;
+                }
+                if slider_resp.hovered() {
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y.abs() > 0.5 {
+                        let step: i16 = if scroll_y > 0.0 { 5 } else { -5 };
+                        next_vol = (next_vol as i16 + step).clamp(0, 100) as u8;
+                        if next_muted && next_vol > 0 {
+                            next_muted = false;
+                        }
+                        changed_persist = true;
+                    }
+                }
+                if slider_resp.has_focus() {
+                    let (inc, dec, home, end) = ui.input(|i| {
+                        (
+                            i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowUp),
+                            i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowDown),
+                            i.key_pressed(egui::Key::Home),
+                            i.key_pressed(egui::Key::End),
+                        )
+                    });
+                    if inc {
+                        next_vol = next_vol.saturating_add(5).min(100);
+                        next_muted = false;
+                        changed_persist = true;
+                    } else if dec {
+                        next_vol = next_vol.saturating_sub(5);
+                        changed_persist = true;
+                    } else if home {
+                        next_vol = 0;
+                        changed_persist = true;
+                    } else if end {
+                        next_vol = 100;
+                        next_muted = false;
+                        changed_persist = true;
+                    }
+                }
+                if next_vol != vol.volume || next_muted != vol.muted {
+                    self.controller.set_volume(next_vol, next_muted);
+                }
+                if changed_persist {
+                    self.persist_now();
+                }
+
+                let active_frac = (next_vol as f32 / 100.0).clamp(0.0, 1.0);
+                let cy = slider_rect.center().y;
+                let track_rect = egui::Rect::from_min_max(
+                    egui::pos2(track_left, cy - 2.0),
+                    egui::pos2(track_right, cy + 2.0),
+                );
+                ui.painter().rect_filled(track_rect, 1.0, t.rail_border);
+
+                let thumb_x = track_left + track_w * active_frac;
+                if thumb_x > track_left {
+                    let fill_rect = egui::Rect::from_min_max(
+                        egui::pos2(track_left, cy - 2.0),
+                        egui::pos2(thumb_x, cy + 2.0),
+                    );
+                    let fill_col = if next_muted {
+                        t.rail_border_strong
+                    } else {
+                        t.accent
+                    };
+                    ui.painter().rect_filled(fill_rect, 1.0, fill_col);
+                }
+
+                let thumb_rect = egui::Rect::from_center_size(
+                    egui::pos2(thumb_x, cy),
+                    egui::vec2(10.0, 20.0),
+                );
+                let thumb_col = if next_muted {
+                    t.rail_fg_muted
+                } else if slider_resp.hovered() || slider_resp.dragged() {
+                    egui::Color32::WHITE
+                } else {
+                    t.rail_fg
+                };
+                ui.painter().rect_filled(thumb_rect, 2.0, thumb_col);
+                ui.painter().rect_stroke(
+                    thumb_rect,
+                    2.0,
+                    egui::Stroke::new(1.0, t.rail_bg),
+                    egui::StrokeKind::Inside,
+                );
+                if slider_resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        slider_rect.expand(1.0),
+                        4.0,
+                        egui::Stroke::new(2.0, t.rail_accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+
+                ui.add_space(6.0);
+
+                // Header row: "Volume" label + tabular readout
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(rail_w, 16.0), egui::Sense::hover());
+                ui.painter().text(
+                    egui::pos2(hdr_rect.left(), hdr_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Volume",
+                    egui::FontId::proportional(12.0),
+                    t.rail_fg_muted,
+                );
+                let (vol_txt, vol_col) = if next_muted {
+                    ("Muted".to_string(), t.rail_accent)
+                } else {
+                    (format!("{next_vol}%"), t.rail_fg)
+                };
+                ui.painter().text(
+                    egui::pos2(hdr_rect.right(), hdr_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    vol_txt,
+                    egui::FontId::monospace(12.0),
+                    vol_col,
+                );
+
+                ui.add_space(10.0);
+                draw_h_rule(ui, t.rail_border);
             });
         });
     }
@@ -1549,8 +1771,25 @@ impl PulsyxGuiApp {
         } else {
             (self.draft.sample_rate, self.draft.frame_ms)
         };
+        let diag_tx = snap
+            .client_diagnostics
+            .as_ref()
+            .map(|d| d.transport.as_str())
+            .unwrap_or("");
         let transport_str = if !snap.running {
             "--"
+        } else if diag_tx == "webrtc-dc" {
+            if snap.https_serve_enabled {
+                "HTTPS · WebRTC (UDP Fast)"
+            } else {
+                "HTTP · WebRTC (UDP Fast)"
+            }
+        } else if diag_tx == "webrtc" {
+            if snap.https_serve_enabled {
+                "HTTPS · WebRTC (UDP · NetEQ)"
+            } else {
+                "HTTP · WebRTC (UDP · NetEQ)"
+            }
         } else if snap.https_serve_enabled {
             "HTTPS · WSS (Opus)"
         } else {
@@ -1636,7 +1875,7 @@ impl PulsyxGuiApp {
                             secondary_button(t, "Copy Summary")
                         };
                         if ui.add(copy_btn).clicked() {
-                            let summary = format!(
+                            let mut summary = format!(
                                 "Pulsyx Stream Stats\nLatency: {}\nRTT: {}\nBuffer: {}\nBitrate: {}\nDrops: {}\nListeners: {}\nFrames Sent: {}\nPacket Rate: {}\nUptime: {}\nDevice: {}\nFormat: {} Stereo {} ms\nTransport: {}\nBind: {}\nTailscale IP: {}\nMagicDNS: {}",
                                 lat_str,
                                 rtt_str,
@@ -1660,6 +1899,60 @@ impl PulsyxGuiApp {
                                     .unwrap_or_else(|| "None".to_string()),
                                 snap.tailscale.dns_name.as_deref().unwrap_or("None"),
                             );
+                            if let Some(d) = &snap.client_diagnostics {
+                                let adaptive_lbl = if d.adaptive {
+                                    format!("On (effective target {} ms)", d.effective_target_ms)
+                                } else {
+                                    format!("Off (fixed {} ms)", d.effective_target_ms)
+                                };
+                                let net_lbl = if d.net_type.is_empty() {
+                                    "unknown"
+                                } else {
+                                    d.net_type.as_str()
+                                };
+                                let tx_lbl = match d.transport.as_str() {
+                                    "webrtc-dc" => "webrtc-dc (UDP Fast)",
+                                    "webrtc" => "webrtc (UDP NetEQ)",
+                                    "ws" => "ws (TCP)",
+                                    "" => "ws (TCP)",
+                                    other => other,
+                                };
+                                let buffer_session_lbl = if d.transport == "webrtc" {
+                                    format!(
+                                        "avg {} ms | peak {} ms | NetEQ target {} ms (min {} ms)",
+                                        d.avg_buffer_ms,
+                                        d.peak_buffer_ms,
+                                        d.effective_target_ms,
+                                        d.neteq_min_ms,
+                                    )
+                                } else {
+                                    format!(
+                                        "avg {} ms | peak {} ms",
+                                        d.avg_buffer_ms,
+                                        d.peak_buffer_ms,
+                                    )
+                                };
+                                summary.push_str(&format!(
+                                    "\n--- Mobile & Drop Diagnostics ---\nTransport: {} | Adaptive Buffer: {}\nBuffer (Session): {}\nJitter Peak: {} ms | Max Arrival Gap: {} ms (Peak {} ms) | Peak RTT: {} ms | Host Capture Gap: peak {} ms\nDrop Breakdown: underruns={} overflows={} seq={} decoder={} server_lag={} reconnects={}\nClient Encoding: {} kbps · {} ms frames | Network: {}",
+                                    tx_lbl,
+                                    adaptive_lbl,
+                                    buffer_session_lbl,
+                                    d.jitter_peak_ms,
+                                    d.max_arrival_gap_ms,
+                                    d.peak_arrival_gap_ms,
+                                    d.peak_rtt_ms,
+                                    snap.levels.peak_capture_gap_ms,
+                                    d.underruns,
+                                    d.overflows,
+                                    d.seq_drops,
+                                    d.decoder_drops,
+                                    d.server_lagged,
+                                    d.reconnects,
+                                    d.opus_bitrate_kbps,
+                                    d.opus_frame_ms,
+                                    net_lbl,
+                                ));
+                            }
                             ui.ctx().copy_text(summary);
                             self.stats_copied_until =
                                 Some(Instant::now() + Duration::from_secs(2));
@@ -2503,6 +2796,7 @@ impl eframe::App for PulsyxGuiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_now();
         self.controller.stop();
     }
 }
@@ -2610,6 +2904,56 @@ fn draw_rail_icon(
         RailIcon::Moon => {
             painter.circle_filled(center, 5.2, color);
             painter.circle_filled(egui::pos2(center.x + 2.7, center.y - 1.8), 4.5, bg);
+        }
+    }
+}
+
+fn draw_speaker_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    muted: bool,
+    color: egui::Color32,
+) {
+    let cx = center.x;
+    let cy = center.y;
+    let body = egui::Rect::from_min_max(
+        egui::pos2(cx - 6.5, cy - 2.4),
+        egui::pos2(cx - 3.5, cy + 2.4),
+    );
+    painter.rect_filled(body, 0.5, color);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(cx - 3.8, cy - 2.4),
+            egui::pos2(cx + 0.2, cy - 5.6),
+            egui::pos2(cx + 0.2, cy + 5.6),
+            egui::pos2(cx - 3.8, cy + 2.4),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+
+    let wave_stroke = egui::Stroke::new(1.4, color);
+    if muted {
+        painter.line_segment(
+            [egui::pos2(cx + 2.4, cy - 2.6), egui::pos2(cx + 6.8, cy + 2.0)],
+            wave_stroke,
+        );
+        painter.line_segment(
+            [egui::pos2(cx + 6.8, cy - 2.6), egui::pos2(cx + 2.4, cy + 2.0)],
+            wave_stroke,
+        );
+    } else {
+        for radius in [3.3_f32, 5.7_f32] {
+            let steps = 6usize;
+            let span = 0.72_f32;
+            let pts: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let frac = i as f32 / steps as f32;
+                    let a = -span + frac * span * 2.0;
+                    egui::pos2(cx + 0.8 + radius * a.cos(), cy + radius * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, wave_stroke));
         }
     }
 }
@@ -3227,6 +3571,8 @@ mod tests {
     fn persisted_config_roundtrip() {
         let cfg = PersistedGuiConfig {
             dark_mode: false,
+            volume: 65,
+            muted: true,
             settings: StreamSettings {
                 port: 9001,
                 ..StreamSettings::default()
@@ -3235,6 +3581,8 @@ mod tests {
         let json = serde_json::to_string(&cfg).expect("serialize");
         let parsed: PersistedGuiConfig = serde_json::from_str(&json).expect("deserialize");
         assert!(!parsed.dark_mode);
+        assert_eq!(parsed.volume, 65);
+        assert!(parsed.muted);
         assert_eq!(parsed.settings.port, 9001);
     }
 }

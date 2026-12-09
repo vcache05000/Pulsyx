@@ -31,6 +31,7 @@ pub fn run_synthetic_capture(
     let mut sample_index: u64 = 0;
     let start = Instant::now();
     let mut next_tick = start;
+    let mut last_active_frame_at: Option<Instant> = None;
 
     info!(
         sample_rate,
@@ -53,8 +54,15 @@ pub fn run_synthetic_capture(
         let timestamp_ms = start.elapsed().as_millis() as u32;
         if let Some(is_silence) = detector.observe(&samples) {
             if is_silence {
+                last_active_frame_at = None;
                 telemetry.mark_silent();
             } else {
+                let now = Instant::now();
+                if let Some(prev) = last_active_frame_at {
+                    let gap_ms = prev.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    telemetry.record_capture_gap_ms(gap_ms);
+                }
+                last_active_frame_at = Some(now);
                 telemetry.update_from_stereo_i16(&samples);
             }
             let frame = Arc::new(RawAudioFrame {

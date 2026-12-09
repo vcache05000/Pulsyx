@@ -76,9 +76,8 @@
       <section class="signal-band" aria-label="Live acoustic timeline">
         <div class="signal-specs" aria-label="Active audio format">
           <span class="spec-item"><span class="spec-k">Format</span> <strong id="specFormat">48 kHz · Stereo</strong></span>
-          <span class="spec-item"><span class="spec-k">Codec</span> <strong id="specCodec">Opus</strong></span>
-          <span class="spec-item"><span class="spec-k">Buffer</span> <strong id="specBuffer">50 ms</strong></span>
-          <span class="spec-item"><span class="spec-k">Frame</span> <strong id="specFrame">10 ms</strong></span>
+          <span class="spec-item"><span class="spec-k">Codec</span> <strong id="specCodec">Opus · 128k</strong></span>
+          <span class="spec-item"><span class="spec-k">Buffer</span> <strong id="specBuffer">Auto · 40 ms</strong></span>
         </div>
         <div class="canvas-wrap">
           <canvas id="waveCanvas" width="760" height="164" aria-label="Live 4-second acoustic timeline and stereo peak meters"></canvas>
@@ -114,11 +113,11 @@
             </button>
             <button type="button" class="profile-btn active" data-profile="balanced">
               <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Balanced</span>
-              <span class="profile-sub">Recommended</span>
+              <span class="profile-sub">Daily</span>
             </button>
             <button type="button" class="profile-btn" data-profile="saver">
               <span class="profile-title"><span class="profile-dot" aria-hidden="true"></span>Saver</span>
-              <span class="profile-sub">Low bandwidth</span>
+              <span class="profile-sub">Data saver</span>
             </button>
           </nav>
         </div>
@@ -143,12 +142,46 @@
     </div>
 
     <div class="sheet-body">
+      <div class="sheet-group" id="transportGroup">
+        <label>Transport</label>
+        <div class="seg" id="transportSeg">
+          <button type="button" class="seg-btn active" data-transport="webrtc">PulsyxUDP</button>
+          <button type="button" class="seg-btn" data-transport="ws">WSTCP</button>
+        </div>
+      </div>
+
       <div class="sheet-group">
         <label>Codec</label>
         <div class="seg seg-3" id="codecSeg">
           <button type="button" class="seg-btn" data-codec="opus">Opus</button>
           <button type="button" class="seg-btn active" data-codec="pcm16">PCM16</button>
           <button type="button" class="seg-btn" data-codec="adpcm">ADPCM</button>
+        </div>
+      </div>
+
+      <div class="sheet-group" id="bitrateGroup">
+        <label>Opus Bitrate</label>
+        <div class="seg seg-4" id="bitrateSeg">
+          <button type="button" class="seg-btn" data-bitrate="64000">64k</button>
+          <button type="button" class="seg-btn active" data-bitrate="128000">128k</button>
+          <button type="button" class="seg-btn" data-bitrate="192000">192k</button>
+          <button type="button" class="seg-btn" data-bitrate="256000">256k</button>
+        </div>
+      </div>
+
+      <div class="sheet-group" id="opusFrameGroup">
+        <label>Opus Frame</label>
+        <div class="seg" id="opusFrameSeg">
+          <button type="button" class="seg-btn active" data-opus-frame="10">10 ms · Low latency</button>
+          <button type="button" class="seg-btn" data-opus-frame="20">20 ms · Resilient</button>
+        </div>
+      </div>
+
+      <div class="sheet-group" id="redGroup">
+        <label>Packet Loss Protection (RED)</label>
+        <div class="seg" id="redSeg">
+          <button type="button" class="seg-btn active" data-red="true">On · Resilient</button>
+          <button type="button" class="seg-btn" data-red="false">Off · Low Latency</button>
         </div>
       </div>
 
@@ -160,15 +193,15 @@
         </div>
       </div>
 
-      <div class="sheet-group">
+      <div class="sheet-group" id="latencyGroup">
         <div class="sheet-row-head">
-          <label for="latencySlider">Target Jitter Buffer</label>
-          <span class="mono-pill" id="latencyVal">50 ms</span>
+          <label for="latencySlider" id="latencyLabel">Min Jitter Buffer</label>
+          <span class="mono-pill" id="latencyVal">40 ms</span>
         </div>
-        <input id="latencySlider" class="fader-slider" type="range" min="20" max="250" step="5" value="50" />
+        <input id="latencySlider" class="fader-slider" type="range" min="20" max="400" step="5" value="40" />
         <div class="preset-row">
-          <button type="button" class="chip" data-latency="25">25 ms</button>
-          <button type="button" class="chip active" data-latency="50">50 ms</button>
+          <button type="button" class="chip" data-latency="30">30 ms</button>
+          <button type="button" class="chip" data-latency="50">50 ms</button>
           <button type="button" class="chip" data-latency="120">120 ms</button>
         </div>
       </div>

@@ -11,13 +11,43 @@ use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::codec::{ChannelMode, ClientEncoderState, CodecKind, RawAudioFrame};
+use crate::codec::{
+    default_opus_bitrate, sanitize_opus_bitrate, sanitize_opus_frame_ms, volume_to_gain,
+    ChannelMode, ClientEncoderState, CodecKind, GainSmoother, RawAudioFrame,
+};
+use crate::webrtc::{start_webrtc_session, WebrtcConfig, WebrtcControl, WebrtcMode};
+
+pub type ServerLogFn = Arc<dyn Fn(bool, String) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeState {
+    pub volume: u8,
+    pub muted: bool,
+}
+
+impl Default for VolumeState {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            muted: false,
+        }
+    }
+}
+
+impl VolumeState {
+    pub fn gain(self) -> f32 {
+        volume_to_gain(self.volume, self.muted)
+    }
+}
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const STYLES_CSS: &str = include_str!("../web/styles.css");
@@ -34,10 +64,39 @@ pub struct ClientTelemetry {
     pub drops: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientDiagnostics {
+    pub effective_target_ms: u32,
+    pub jitter_peak_ms: u32,
+    pub max_arrival_gap_ms: u32,
+    pub peak_rtt_ms: u32,
+    pub peak_arrival_gap_ms: u32,
+    pub underruns: u64,
+    pub overflows: u64,
+    pub seq_drops: u64,
+    pub decoder_drops: u64,
+    pub server_lagged: u64,
+    pub reconnects: u64,
+    pub opus_frame_ms: u32,
+    pub opus_bitrate_kbps: u32,
+    pub adaptive: bool,
+    pub net_type: String,
+    pub transport: String,
+    pub avg_buffer_ms: u32,
+    pub peak_buffer_ms: u32,
+    pub neteq_min_ms: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ClientEntry {
     reported: Option<ClientTelemetry>,
     lagged_drops: u64,
+    diagnostics: Option<ClientDiagnostics>,
+    peak_rtt_ms: u32,
+    peak_arrival_gap_ms: u32,
+    buffer_sum_ms: u64,
+    buffer_samples: u64,
+    peak_buffer_ms: u32,
 }
 
 #[derive(Debug, Default)]
@@ -58,7 +117,34 @@ impl ClientStatsStore {
     pub fn update(&self, id: u64, stats: ClientTelemetry) {
         if let Ok(mut guard) = self.entries.write() {
             let entry = guard.entry(id).or_default();
+            entry.peak_rtt_ms = entry.peak_rtt_ms.max(stats.rtt_ms);
+            if stats.buffer_ms > 0 {
+                entry.buffer_sum_ms = entry.buffer_sum_ms.saturating_add(stats.buffer_ms as u64);
+                entry.buffer_samples = entry.buffer_samples.saturating_add(1);
+                entry.peak_buffer_ms = entry.peak_buffer_ms.max(stats.buffer_ms);
+            }
             entry.reported = Some(stats);
+        }
+    }
+
+    pub fn update_diagnostics(&self, id: u64, mut diag: ClientDiagnostics) {
+        if let Ok(mut guard) = self.entries.write() {
+            let entry = guard.entry(id).or_default();
+            let reported_rtt = entry.reported.map(|r| r.rtt_ms).unwrap_or(0);
+            entry.peak_rtt_ms = entry.peak_rtt_ms.max(reported_rtt).max(diag.peak_rtt_ms);
+            entry.peak_arrival_gap_ms = entry
+                .peak_arrival_gap_ms
+                .max(diag.max_arrival_gap_ms)
+                .max(diag.peak_arrival_gap_ms);
+            diag.peak_rtt_ms = entry.peak_rtt_ms;
+            diag.peak_arrival_gap_ms = entry.peak_arrival_gap_ms;
+            diag.server_lagged = entry.lagged_drops;
+            diag.avg_buffer_ms = entry
+                .buffer_sum_ms
+                .checked_div(entry.buffer_samples)
+                .unwrap_or(0) as u32;
+            diag.peak_buffer_ms = entry.peak_buffer_ms;
+            entry.diagnostics = Some(diag);
         }
     }
 
@@ -106,6 +192,60 @@ impl ClientStatsStore {
             drops,
         })
     }
+
+    pub fn diagnostics(&self) -> Option<ClientDiagnostics> {
+        let guard = self.entries.read().ok()?;
+        let mut agg = ClientDiagnostics::default();
+        let mut any = false;
+        let mut total_buf_sum = 0u64;
+        let mut total_buf_samples = 0u64;
+        for entry in guard.values() {
+            if entry.diagnostics.is_none() && entry.lagged_drops == 0 {
+                continue;
+            }
+            any = true;
+            agg.server_lagged = agg.server_lagged.saturating_add(entry.lagged_drops);
+            agg.peak_rtt_ms = agg.peak_rtt_ms.max(entry.peak_rtt_ms);
+            agg.peak_arrival_gap_ms = agg.peak_arrival_gap_ms.max(entry.peak_arrival_gap_ms);
+            agg.peak_buffer_ms = agg.peak_buffer_ms.max(entry.peak_buffer_ms);
+            total_buf_sum = total_buf_sum.saturating_add(entry.buffer_sum_ms);
+            total_buf_samples = total_buf_samples.saturating_add(entry.buffer_samples);
+            if let Some(d) = &entry.diagnostics {
+                agg.effective_target_ms = agg.effective_target_ms.max(d.effective_target_ms);
+                agg.jitter_peak_ms = agg.jitter_peak_ms.max(d.jitter_peak_ms);
+                agg.max_arrival_gap_ms = agg.max_arrival_gap_ms.max(d.max_arrival_gap_ms);
+                agg.underruns = agg.underruns.saturating_add(d.underruns);
+                agg.overflows = agg.overflows.saturating_add(d.overflows);
+                agg.seq_drops = agg.seq_drops.saturating_add(d.seq_drops);
+                agg.decoder_drops = agg.decoder_drops.saturating_add(d.decoder_drops);
+                agg.reconnects = agg.reconnects.saturating_add(d.reconnects);
+                if agg.opus_frame_ms == 0 {
+                    agg.opus_frame_ms = d.opus_frame_ms;
+                }
+                if agg.opus_bitrate_kbps == 0 {
+                    agg.opus_bitrate_kbps = d.opus_bitrate_kbps;
+                }
+                agg.adaptive = agg.adaptive || d.adaptive;
+                if agg.net_type.is_empty() && !d.net_type.is_empty() {
+                    agg.net_type = d.net_type.clone();
+                }
+                if !d.transport.is_empty()
+                    && (agg.transport.is_empty()
+                        || d.transport == "webrtc-dc"
+                        || (d.transport == "webrtc" && agg.transport != "webrtc-dc"))
+                {
+                    agg.transport = d.transport.clone();
+                }
+                agg.neteq_min_ms = agg.neteq_min_ms.max(d.neteq_min_ms);
+            }
+        }
+        if any {
+            agg.avg_buffer_ms = total_buf_sum.checked_div(total_buf_samples).unwrap_or(0) as u32;
+            Some(agg)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -117,7 +257,10 @@ pub struct AppState {
     pub frame_ms: u32,
     pub start_time: Instant,
     pub tailscale_url: Option<String>,
+    pub udp_port: u16,
+    pub volume_tx: watch::Sender<VolumeState>,
     pub client_stats: Arc<ClientStatsStore>,
+    pub log_sink: Option<ServerLogFn>,
 }
 
 #[derive(Debug, Serialize)]
@@ -130,12 +273,19 @@ pub struct HostInfoResponse {
     pub clients: usize,
     pub tailscale_url: Option<String>,
     pub codecs: [&'static str; 3],
+    pub webrtc: bool,
+    pub volume: u8,
+    pub muted: bool,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WsQuery {
     pub codec: Option<String>,
     pub channels: Option<u8>,
+    pub opus_frame_ms: Option<u32>,
+    pub bitrate: Option<u32>,
+    pub audio: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,9 +294,12 @@ enum ClientControlMsg {
     Ping {
         t: Option<f64>,
     },
+    #[serde(rename_all = "camelCase")]
     Config {
         codec: Option<String>,
         channels: Option<u8>,
+        opus_frame_ms: Option<u32>,
+        bitrate: Option<u32>,
     },
     #[serde(rename_all = "camelCase")]
     Stats {
@@ -155,7 +308,40 @@ enum ClientControlMsg {
         buffer_ms: Option<u32>,
         bitrate_kbps: Option<u32>,
         drops: Option<u64>,
+        effective_target_ms: Option<u32>,
+        jitter_peak_ms: Option<u32>,
+        max_arrival_gap_ms: Option<u32>,
+        underruns: Option<u64>,
+        overflows: Option<u64>,
+        seq_drops: Option<u64>,
+        decoder_drops: Option<u64>,
+        reconnects: Option<u64>,
+        opus_frame_ms: Option<u32>,
+        opus_bitrate_kbps: Option<u32>,
+        adaptive: Option<bool>,
+        net_type: Option<String>,
+        transport: Option<String>,
+        neteq_min_ms: Option<u32>,
     },
+    #[serde(rename_all = "camelCase")]
+    Event {
+        message: String,
+        level: Option<String>,
+    },
+    #[serde(rename = "webrtc_offer", rename_all = "camelCase")]
+    WebrtcOffer {
+        sdp: String,
+        mode: Option<String>,
+        codec: Option<String>,
+        channels: Option<u8>,
+        opus_frame_ms: Option<u32>,
+        bitrate: Option<u32>,
+        red: Option<bool>,
+    },
+    #[serde(rename = "webrtc_stop")]
+    WebrtcStop,
+    #[serde(rename_all = "camelCase")]
+    Volume { volume: u8, muted: bool },
 }
 
 /// Wraps `TcpListener` to enable `TCP_NODELAY` on every accepted connection for minimal latency.
@@ -261,6 +447,7 @@ async fn api_info(State(state): State<AppState>) -> Json<HostInfoResponse> {
         .read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| "Windows System Audio".to_string());
+    let vol = *state.volume_tx.borrow();
     Json(HostInfoResponse {
         version: env!("CARGO_PKG_VERSION"),
         device_name,
@@ -269,6 +456,9 @@ async fn api_info(State(state): State<AppState>) -> Json<HostInfoResponse> {
         clients: state.clients.load(Ordering::Relaxed),
         tailscale_url: state.tailscale_url.clone(),
         codecs: ["opus", "pcm16", "adpcm"],
+        webrtc: true,
+        volume: vol.volume,
+        muted: vol.muted,
     })
 }
 
@@ -286,8 +476,38 @@ async fn ws_handler(
         .channels
         .and_then(ChannelMode::from_u8)
         .unwrap_or(ChannelMode::Stereo);
+    let initial_opus_frame_ms = query
+        .opus_frame_ms
+        .map(sanitize_opus_frame_ms)
+        .unwrap_or_else(|| sanitize_opus_frame_ms(state.frame_ms));
+    let initial_bitrate = query.bitrate.map(sanitize_opus_bitrate);
+    let start_ws_audio = query.audio != Some(0);
 
-    ws.on_upgrade(move |socket| handle_ws_client(socket, state, initial_codec, initial_channels))
+    ws.on_upgrade(move |socket| {
+        handle_ws_client(
+            socket,
+            state,
+            initial_codec,
+            initial_channels,
+            initial_opus_frame_ms,
+            initial_bitrate,
+            start_ws_audio,
+        )
+    })
+}
+
+fn emit_server_log(state: &AppState, is_warn: bool, msg: String) {
+    if let Some(sink) = &state.log_sink {
+        sink(is_warn, msg);
+    }
+}
+
+fn effective_opus_bitrate(codec: CodecKind, channels: ChannelMode, bitrate: Option<u32>) -> u32 {
+    if codec == CodecKind::Opus {
+        bitrate.unwrap_or_else(|| default_opus_bitrate(channels))
+    } else {
+        0
+    }
 }
 
 struct ClientCounterGuard {
@@ -303,11 +523,29 @@ impl Drop for ClientCounterGuard {
     }
 }
 
+async fn teardown_webrtc(
+    session: &mut Option<(WebrtcMode, mpsc::Sender<WebrtcControl>, JoinHandle<()>)>,
+) {
+    if let Some((_, ctrl_tx, mut handle)) = session.take() {
+        let _ = ctrl_tx.try_send(WebrtcControl::Stop);
+        drop(ctrl_tx);
+        if tokio::time::timeout(Duration::from_millis(250), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
 async fn handle_ws_client(
     socket: WebSocket,
     state: AppState,
     mut codec: CodecKind,
     mut channels: ChannelMode,
+    mut opus_frame_ms: u32,
+    mut opus_bitrate: Option<u32>,
+    start_ws_audio: bool,
 ) {
     let active = state.clients.fetch_add(1, Ordering::Relaxed) + 1;
     let client_id = state.client_stats.register();
@@ -316,11 +554,45 @@ async fn handle_ws_client(
         stats: state.client_stats.clone(),
         client_id,
     };
-    info!(active_clients = active, ?codec, ?channels, "web client connected");
+    let active_bps = effective_opus_bitrate(codec, channels, opus_bitrate);
+    info!(
+        active_clients = active,
+        ?codec,
+        ?channels,
+        opus_frame_ms,
+        bitrate_bps = active_bps,
+        "web client connected"
+    );
+    emit_server_log(
+        &state,
+        false,
+        if codec == CodecKind::Opus {
+            format!(
+                "Web client #{client_id} connected (Opus {}k · {} ms · {})",
+                active_bps / 1000,
+                opus_frame_ms,
+                if channels == ChannelMode::Stereo {
+                    "stereo"
+                } else {
+                    "mono"
+                }
+            )
+        } else {
+            format!("Web client #{client_id} connected ({codec:?} {channels:?})")
+        },
+    );
 
     let (mut sink, mut stream) = socket.split();
     let mut rx = state.tx.subscribe();
+    let mut volume_rx = state.volume_tx.subscribe();
+    let initial_vol = *volume_rx.borrow_and_update();
     let mut encoder_state = ClientEncoderState::default();
+    let mut gain_smoother = GainSmoother::default();
+    let mut last_event_at: Option<Instant> = None;
+    let mut ws_audio_paused = !start_ws_audio;
+    let mut webrtc_red = true;
+    let mut webrtc_session: Option<(WebrtcMode, mpsc::Sender<WebrtcControl>, JoinHandle<()>)> =
+        None;
 
     let hello = serde_json::json!({
         "type": "hello",
@@ -329,6 +601,10 @@ async fn handle_ws_client(
         "deviceName": state.device_name.read().map(|g| g.clone()).unwrap_or_default(),
         "codec": codec,
         "channels": channels.count(),
+        "opusFrameMs": opus_frame_ms,
+        "bitrate": active_bps,
+        "volume": initial_vol.volume,
+        "muted": initial_vol.muted,
         "serverTimeMs": state.start_time.elapsed().as_millis() as u64,
     });
     if sink
@@ -339,29 +615,126 @@ async fn handle_ws_client(
         return;
     }
 
+    let max_backlog = (500 / state.frame_ms.max(1)).max(25) as usize;
+    let keep_recent = (120 / state.frame_ms.max(1)).max(6) as usize;
+
     loop {
         tokio::select! {
-            recv = rx.recv() => {
+            recv = rx.recv(), if !ws_audio_paused => {
                 match recv {
-                    Ok(frame) => {
-                        let pkt = encoder_state.encode(&frame, codec, channels);
-                        match tokio::time::timeout(
-                            Duration::from_millis(500),
-                            sink.send(Message::Binary(pkt))
-                        ).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) | Err(_) => {
-                                debug!("client socket send closed or timed out");
-                                break;
+                    Ok(mut frame) => {
+                        if rx.len() > max_backlog {
+                            let to_skip = rx.len().saturating_sub(keep_recent);
+                            let mut skipped = 0u64;
+                            for _ in 0..to_skip {
+                                match rx.try_recv() {
+                                    Ok(newer) => {
+                                        frame = newer;
+                                        skipped = skipped.saturating_add(1);
+                                    }
+                                    Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                                        skipped = skipped.saturating_add(n);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if skipped > 0 {
+                                state.client_stats.record_lagged(client_id, skipped);
+                                encoder_state.note_lagged(skipped);
+                                emit_server_log(
+                                    &state,
+                                    true,
+                                    format!("Client #{client_id} backlog fast-forward ({skipped} frames)"),
+                                );
+                            }
+                        }
+
+                        let mut batch: Vec<Bytes> = Vec::with_capacity(4);
+                        let target_gain = (*volume_rx.borrow()).gain();
+                        let scaled = gain_smoother.process(&frame, target_gain);
+                        if let Some(pkt) = encoder_state.encode_configured(
+                            &scaled,
+                            codec,
+                            channels,
+                            opus_frame_ms,
+                            opus_bitrate,
+                        ) {
+                            batch.push(pkt);
+                        }
+                        for _ in 0..3 {
+                            match rx.try_recv() {
+                                Ok(next_frame) => {
+                                    let target_gain = (*volume_rx.borrow()).gain();
+                                    let scaled_next = gain_smoother.process(&next_frame, target_gain);
+                                    if let Some(pkt) = encoder_state.encode_configured(
+                                        &scaled_next,
+                                        codec,
+                                        channels,
+                                        opus_frame_ms,
+                                        opus_bitrate,
+                                    ) {
+                                        batch.push(pkt);
+                                    }
+                                }
+                                Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                                    state.client_stats.record_lagged(client_id, skipped);
+                                    encoder_state.note_lagged(skipped);
+                                    emit_server_log(
+                                        &state,
+                                        true,
+                                        format!("Client #{client_id} lagged behind broadcast ({skipped} frames)"),
+                                    );
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+
+                        if !batch.is_empty() {
+                            let send_fut = async {
+                                for pkt in batch {
+                                    sink.feed(Message::Binary(pkt)).await?;
+                                }
+                                sink.flush().await
+                            };
+                            match tokio::time::timeout(Duration::from_secs(4), send_fut).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) | Err(_) => {
+                                    debug!("client socket send closed or timed out");
+                                    emit_server_log(
+                                        &state,
+                                        true,
+                                        format!("Client #{client_id} write stalled (>4s); disconnected"),
+                                    );
+                                    break;
+                                }
                             }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         debug!(skipped, "client lagged behind broadcast; jumped to live");
                         state.client_stats.record_lagged(client_id, skipped);
-                        encoder_state.reset();
+                        encoder_state.note_lagged(skipped);
+                        emit_server_log(
+                            &state,
+                            true,
+                            format!("Client #{client_id} lagged behind broadcast ({skipped} frames)"),
+                        );
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            vol_res = volume_rx.changed() => {
+                if vol_res.is_ok() {
+                    let vol = *volume_rx.borrow_and_update();
+                    let msg = serde_json::json!({
+                        "type": "volume",
+                        "volume": vol.volume,
+                        "muted": vol.muted,
+                    });
+                    if sink.send(Message::Text(msg.to_string().into())).await.is_err() {
+                        break;
+                    }
                 }
             }
             incoming = stream.next() => {
@@ -381,18 +754,62 @@ async fn handle_ws_client(
                                         break;
                                     }
                                 }
-                                ClientControlMsg::Config { codec: new_codec, channels: new_ch } => {
+                                ClientControlMsg::Config {
+                                    codec: new_codec,
+                                    channels: new_ch,
+                                    opus_frame_ms: new_opus_frame_ms,
+                                    bitrate: new_bitrate,
+                                } => {
+                                    let mut need_reset = false;
                                     if let Some(c) = new_codec.as_deref().and_then(CodecKind::from_str_loose) {
-                                        codec = c;
+                                        if c != codec {
+                                            codec = c;
+                                            need_reset = true;
+                                        }
                                     }
                                     if let Some(ch) = new_ch.and_then(ChannelMode::from_u8) {
-                                        channels = ch;
+                                        if ch != channels {
+                                            channels = ch;
+                                            need_reset = true;
+                                        }
                                     }
-                                    encoder_state.reset();
+                                    if let Some(fm) = new_opus_frame_ms.map(sanitize_opus_frame_ms) {
+                                        if fm != opus_frame_ms {
+                                            opus_frame_ms = fm;
+                                            need_reset = true;
+                                        }
+                                    }
+                                    if let Some(bps) = new_bitrate.map(sanitize_opus_bitrate) {
+                                        opus_bitrate = Some(bps);
+                                        if !need_reset {
+                                            encoder_state.set_opus_bitrate(bps);
+                                        }
+                                    }
+                                    if need_reset {
+                                        encoder_state.reset();
+                                    }
+                                    let ack_bps = effective_opus_bitrate(codec, channels, opus_bitrate);
+                                    if let Some((rtc_mode, ctrl_tx, _)) = &webrtc_session {
+                                        if *rtc_mode == WebrtcMode::DataChannel
+                                            || codec == CodecKind::Opus
+                                        {
+                                            let _ = ctrl_tx.try_send(WebrtcControl::UpdateConfig(
+                                                WebrtcConfig {
+                                                    codec,
+                                                    channels,
+                                                    opus_frame_ms,
+                                                    bitrate_bps: ack_bps,
+                                                    red: webrtc_red,
+                                                },
+                                            ));
+                                        }
+                                    }
                                     let ack = serde_json::json!({
                                         "type": "config_ack",
                                         "codec": codec,
                                         "channels": channels.count(),
+                                        "opusFrameMs": opus_frame_ms,
+                                        "bitrate": ack_bps,
                                     });
                                     if sink.send(Message::Text(ack.to_string().into())).await.is_err() {
                                         break;
@@ -404,6 +821,20 @@ async fn handle_ws_client(
                                     buffer_ms,
                                     bitrate_kbps,
                                     drops,
+                                    effective_target_ms,
+                                    jitter_peak_ms,
+                                    max_arrival_gap_ms,
+                                    underruns,
+                                    overflows,
+                                    seq_drops,
+                                    decoder_drops,
+                                    reconnects,
+                                    opus_frame_ms: rep_frame_ms,
+                                    opus_bitrate_kbps,
+                                    adaptive,
+                                    net_type,
+                                    transport,
+                                    neteq_min_ms,
                                 } => {
                                     state.client_stats.update(
                                         client_id,
@@ -415,6 +846,197 @@ async fn handle_ws_client(
                                             drops: drops.unwrap_or(0),
                                         },
                                     );
+                                    if effective_target_ms.is_some()
+                                        || jitter_peak_ms.is_some()
+                                        || max_arrival_gap_ms.is_some()
+                                        || underruns.is_some()
+                                        || overflows.is_some()
+                                        || seq_drops.is_some()
+                                        || decoder_drops.is_some()
+                                        || reconnects.is_some()
+                                        || net_type.is_some()
+                                        || transport.is_some()
+                                        || neteq_min_ms.is_some()
+                                    {
+                                        state.client_stats.update_diagnostics(
+                                            client_id,
+                                            ClientDiagnostics {
+                                                effective_target_ms: effective_target_ms.unwrap_or(0),
+                                                jitter_peak_ms: jitter_peak_ms.unwrap_or(0),
+                                                max_arrival_gap_ms: max_arrival_gap_ms.unwrap_or(0),
+                                                peak_rtt_ms: rtt_ms.unwrap_or(0),
+                                                peak_arrival_gap_ms: max_arrival_gap_ms.unwrap_or(0),
+                                                underruns: underruns.unwrap_or(0),
+                                                overflows: overflows.unwrap_or(0),
+                                                seq_drops: seq_drops.unwrap_or(0),
+                                                decoder_drops: decoder_drops.unwrap_or(0),
+                                                server_lagged: 0,
+                                                reconnects: reconnects.unwrap_or(0),
+                                                opus_frame_ms: rep_frame_ms.unwrap_or(opus_frame_ms),
+                                                opus_bitrate_kbps: opus_bitrate_kbps.unwrap_or_else(|| {
+                                                    effective_opus_bitrate(
+                                                        codec,
+                                                        channels,
+                                                        opus_bitrate,
+                                                    ) / 1000
+                                                }),
+                                                adaptive: adaptive.unwrap_or(false),
+                                                net_type: net_type.unwrap_or_default(),
+                                                transport: transport.unwrap_or_default(),
+                                                avg_buffer_ms: 0,
+                                                peak_buffer_ms: 0,
+                                                neteq_min_ms: neteq_min_ms.unwrap_or(0),
+                                            },
+                                        );
+                                    }
+                                }
+                                ClientControlMsg::Event { message, level } => {
+                                    let allow = last_event_at
+                                        .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(500));
+                                    if allow {
+                                        last_event_at = Some(Instant::now());
+                                        let sanitized: String = message
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .take(160)
+                                            .collect();
+                                        if !sanitized.is_empty() {
+                                            let is_warn = level
+                                                .as_deref()
+                                                .is_some_and(|l| l.eq_ignore_ascii_case("warn"));
+                                            emit_server_log(
+                                                &state,
+                                                is_warn,
+                                                format!("Client #{client_id}: {sanitized}"),
+                                            );
+                                        }
+                                    }
+                                }
+                                ClientControlMsg::WebrtcOffer {
+                                    sdp,
+                                    mode: offer_mode,
+                                    codec: offer_codec,
+                                    channels: offer_ch,
+                                    opus_frame_ms: offer_fm,
+                                    bitrate: offer_bps,
+                                    red: offer_red,
+                                } => {
+                                    teardown_webrtc(&mut webrtc_session).await;
+                                    webrtc_red = offer_red.unwrap_or(true);
+                                    let rtc_mode = if offer_mode
+                                        .as_deref()
+                                        .is_some_and(|m| m.eq_ignore_ascii_case("datachannel"))
+                                    {
+                                        WebrtcMode::DataChannel
+                                    } else {
+                                        WebrtcMode::Media
+                                    };
+                                    codec = match rtc_mode {
+                                        WebrtcMode::Media => CodecKind::Opus,
+                                        WebrtcMode::DataChannel => offer_codec
+                                            .as_deref()
+                                            .and_then(CodecKind::from_str_loose)
+                                            .unwrap_or(codec),
+                                    };
+                                    if let Some(ch) = offer_ch.and_then(ChannelMode::from_u8) {
+                                        channels = ch;
+                                    }
+                                    if let Some(fm) = offer_fm.map(sanitize_opus_frame_ms) {
+                                        opus_frame_ms = fm;
+                                    }
+                                    if let Some(bps) = offer_bps.map(sanitize_opus_bitrate) {
+                                        opus_bitrate = Some(bps);
+                                    }
+                                    let bps = effective_opus_bitrate(
+                                        CodecKind::Opus,
+                                        channels,
+                                        opus_bitrate,
+                                    );
+                                    let cfg = WebrtcConfig {
+                                        codec,
+                                        channels,
+                                        opus_frame_ms,
+                                        bitrate_bps: bps,
+                                        red: webrtc_red,
+                                    };
+                                    match start_webrtc_session(
+                                        &sdp,
+                                        state.udp_port,
+                                        rtc_mode,
+                                        cfg,
+                                        state.tx.subscribe(),
+                                        state.volume_tx.subscribe(),
+                                        state.client_stats.clone(),
+                                        client_id,
+                                        state.log_sink.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(res) => {
+                                            ws_audio_paused = true;
+                                            let reply = serde_json::json!({
+                                                "type": "webrtc_answer",
+                                                "sdp": res.answer_sdp,
+                                                "udpPort": res.udp_port,
+                                            });
+                                            webrtc_session =
+                                                Some((rtc_mode, res.ctrl_tx, res.task));
+                                            if sink
+                                                .send(Message::Text(reply.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            ws_audio_paused = false;
+                                            emit_server_log(
+                                                &state,
+                                                true,
+                                                format!("Client #{client_id} WebRTC offer failed: {err}"),
+                                            );
+                                            let reply = serde_json::json!({
+                                                "type": "webrtc_error",
+                                                "message": err.to_string(),
+                                            });
+                                            if sink
+                                                .send(Message::Text(reply.to_string().into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                ClientControlMsg::WebrtcStop => {
+                                    teardown_webrtc(&mut webrtc_session).await;
+                                    encoder_state.reset();
+                                    ws_audio_paused = false;
+                                    let reply = serde_json::json!({ "type": "webrtc_stopped" });
+                                    if sink
+                                        .send(Message::Text(reply.to_string().into()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                ClientControlMsg::Volume { volume, muted } => {
+                                    let next = VolumeState {
+                                        volume: volume.min(100),
+                                        muted,
+                                    };
+                                    state.volume_tx.send_if_modified(|cur| {
+                                        if *cur != next {
+                                            *cur = next;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    });
+                                    let _ = volume_rx.borrow_and_update();
                                 }
                             }
                         }
@@ -427,6 +1049,7 @@ async fn handle_ws_client(
         }
     }
 
+    teardown_webrtc(&mut webrtc_session).await;
     info!("web client disconnected");
 }
 
@@ -477,5 +1100,205 @@ mod tests {
 
         store.remove(id);
         assert_eq!(store.aggregate(), None);
+    }
+
+    #[test]
+    fn ws_query_and_config_parse_bitrate_and_frame_ms() {
+        let q: WsQuery =
+            serde_json::from_str(r#"{"codec":"opus","channels":2,"opusFrameMs":20,"bitrate":256000}"#)
+                .unwrap();
+        assert_eq!(q.codec.as_deref(), Some("opus"));
+        assert_eq!(q.channels, Some(2));
+        assert_eq!(q.opus_frame_ms, Some(20));
+        assert_eq!(q.bitrate, Some(256_000));
+
+        // Backwards compatible when new fields are omitted
+        let q_old: WsQuery = serde_json::from_str(r#"{"codec":"pcm16"}"#).unwrap();
+        assert_eq!(q_old.opus_frame_ms, None);
+        assert_eq!(q_old.bitrate, None);
+
+        let cfg: ClientControlMsg = serde_json::from_str(
+            r#"{"type":"config","codec":"opus","channels":2,"opusFrameMs":10,"bitrate":192000}"#,
+        )
+        .unwrap();
+        match cfg {
+            ClientControlMsg::Config {
+                codec,
+                channels,
+                opus_frame_ms,
+                bitrate,
+            } => {
+                assert_eq!(codec.as_deref(), Some("opus"));
+                assert_eq!(channels, Some(2));
+                assert_eq!(opus_frame_ms, Some(10));
+                assert_eq!(bitrate, Some(192_000));
+            }
+            _ => panic!("expected Config"),
+        }
+    }
+
+    #[test]
+    fn client_stats_store_diagnostics_aggregation() {
+        let store = ClientStatsStore::default();
+        assert_eq!(store.diagnostics(), None);
+
+        let id = store.register();
+        store.record_lagged(id, 4);
+        store.update(
+            id,
+            ClientTelemetry {
+                latency_ms: 48,
+                rtt_ms: 35,
+                buffer_ms: 42,
+                bitrate_kbps: 256,
+                drops: 2,
+            },
+        );
+        store.update(
+            id,
+            ClientTelemetry {
+                latency_ms: 72,
+                rtt_ms: 20,
+                buffer_ms: 98,
+                bitrate_kbps: 256,
+                drops: 2,
+            },
+        );
+        store.update_diagnostics(
+            id,
+            ClientDiagnostics {
+                effective_target_ms: 65,
+                jitter_peak_ms: 22,
+                max_arrival_gap_ms: 85,
+                peak_rtt_ms: 12,
+                peak_arrival_gap_ms: 40,
+                underruns: 1,
+                overflows: 0,
+                seq_drops: 1,
+                decoder_drops: 0,
+                server_lagged: 0,
+                reconnects: 1,
+                opus_frame_ms: 10,
+                opus_bitrate_kbps: 256,
+                adaptive: true,
+                net_type: "cellular".to_string(),
+                transport: "webrtc".to_string(),
+                avg_buffer_ms: 0,
+                peak_buffer_ms: 0,
+                neteq_min_ms: 25,
+            },
+        );
+
+        let d = store.diagnostics().expect("diagnostics present");
+        assert_eq!(d.effective_target_ms, 65);
+        assert_eq!(d.neteq_min_ms, 25);
+        assert_eq!(d.jitter_peak_ms, 22);
+        assert_eq!(d.max_arrival_gap_ms, 85);
+        assert_eq!(d.peak_arrival_gap_ms, 85);
+        assert_eq!(d.peak_rtt_ms, 35);
+        assert_eq!(d.avg_buffer_ms, 70);
+        assert_eq!(d.peak_buffer_ms, 98);
+        assert_eq!(d.underruns, 1);
+        assert_eq!(d.seq_drops, 1);
+        assert_eq!(d.server_lagged, 4);
+        assert_eq!(d.reconnects, 1);
+        assert_eq!(d.opus_bitrate_kbps, 256);
+        assert_eq!(d.net_type, "cellular");
+        assert_eq!(d.transport, "webrtc");
+        assert!(d.adaptive);
+    }
+
+    #[tokio::test]
+    async fn ws_streams_opus_256k_and_handles_live_config_update() {
+        use crate::codec::decode_packet;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        let (tx, _rx) = broadcast::channel(32);
+        let (volume_tx, _volume_rx) = watch::channel(VolumeState::default());
+        let state = AppState {
+            tx: tx.clone(),
+            clients: Arc::new(AtomicUsize::new(0)),
+            device_name: Arc::new(RwLock::new("Test Tone".to_string())),
+            sample_rate: 48_000,
+            frame_ms: 10,
+            start_time: Instant::now(),
+            tailscale_url: None,
+            udp_port: 0,
+            volume_tx,
+            client_stats: Arc::new(ClientStatsStore::default()),
+            log_sink: None,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sd_tx, mut sd_rx) = tokio::sync::watch::channel(false);
+        let srv_handle = tokio::spawn(async move {
+            let _ = serve(listener, state, async move {
+                let _ = sd_rx.changed().await;
+            })
+            .await;
+        });
+
+        let url = format!("ws://{addr}/ws?codec=opus&channels=2&opusFrameMs=10&bitrate=256000");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        // First message should be hello with opusFrameMs=10 and bitrate=256000
+        let hello_msg = ws.next().await.unwrap().unwrap();
+        let hello_json: serde_json::Value = match hello_msg {
+            WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected hello text, got {other:?}"),
+        };
+        assert_eq!(hello_json["type"], "hello");
+        assert_eq!(hello_json["opusFrameMs"], 10);
+        assert_eq!(hello_json["bitrate"], 256_000);
+
+        // Send live bitrate config update (should ack without dropping stream)
+        ws.send(WsMsg::Text(
+            r#"{"type":"config","codec":"opus","channels":2,"opusFrameMs":10,"bitrate":192000}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let ack_msg = ws.next().await.unwrap().unwrap();
+        let ack_json: serde_json::Value = match ack_msg {
+            WsMsg::Text(t) => serde_json::from_str(&t).unwrap(),
+            other => panic!("expected config_ack text, got {other:?}"),
+        };
+        assert_eq!(ack_json["type"], "config_ack");
+        assert_eq!(ack_json["bitrate"], 192_000);
+
+        // Push 3 audio frames into broadcast channel
+        let samples = vec![4000i16; 480 * 2];
+        for seq in 0..3u32 {
+            let _ = tx.send(Arc::new(RawAudioFrame {
+                seq,
+                timestamp_ms: seq * 10,
+                sample_rate: 48_000,
+                samples: samples.clone(),
+                frame_count: 480,
+                is_silence: false,
+            }));
+        }
+
+        // Verify 3 binary Opus packets arrive with contiguous wire seq 0, 1, 2
+        for expected_seq in 0..3u32 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            match msg {
+                WsMsg::Binary(bytes) => {
+                    let dec = decode_packet(&bytes).unwrap();
+                    assert_eq!(dec.payload_type, crate::codec::PayloadType::Opus);
+                    assert_eq!(dec.seq, expected_seq);
+                    assert_eq!(dec.frame_count, 480);
+                }
+                other => panic!("expected binary audio packet, got {other:?}"),
+            }
+        }
+
+        let _ = sd_tx.send(true);
+        let _ = srv_handle.await;
     }
 }

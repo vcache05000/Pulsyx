@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::{bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
 use rusty_opus::{Application, OpusDecoder, OpusEncoder};
@@ -84,6 +86,60 @@ pub struct RawAudioFrame {
     pub is_silence: bool,
 }
 
+/// Maps UI volume (`0..=100`) and mute flag to a linear amplitude multiplier using a quadratic perceptual taper.
+pub fn volume_to_gain(volume: u8, muted: bool) -> f32 {
+    if muted || volume == 0 {
+        0.0
+    } else if volume >= 100 {
+        1.0
+    } else {
+        (volume as f32 / 100.0).powi(2)
+    }
+}
+
+/// Ramps stereo PCM gain smoothly across frame boundaries to avoid clicks when volume changes.
+#[derive(Debug, Clone, Copy)]
+pub struct GainSmoother {
+    prev_gain: f32,
+}
+
+impl Default for GainSmoother {
+    fn default() -> Self {
+        Self { prev_gain: 1.0 }
+    }
+}
+
+impl GainSmoother {
+    pub fn process<'a>(&mut self, frame: &'a RawAudioFrame, target_gain: f32) -> Cow<'a, RawAudioFrame> {
+        let start = self.prev_gain;
+        let end = target_gain.clamp(0.0, 1.0);
+        self.prev_gain = end;
+
+        if frame.is_silence || frame.samples.is_empty() || (start == 1.0 && end == 1.0) {
+            return Cow::Borrowed(frame);
+        }
+
+        let mut out = frame.clone();
+        if start == 0.0 && end == 0.0 {
+            out.samples.fill(0);
+            return Cow::Owned(out);
+        }
+
+        let pair_count = out.samples.len() / 2;
+        if pair_count == 0 {
+            return Cow::Owned(out);
+        }
+        let inv_n = 1.0 / pair_count as f32;
+        for (i, pair) in out.samples.chunks_exact_mut(2).enumerate() {
+            let t = (i + 1) as f32 * inv_n;
+            let g = start + (end - start) * t;
+            pair[0] = ((pair[0] as f32 * g).round()).clamp(-32768.0, 32767.0) as i16;
+            pair[1] = ((pair[1] as f32 * g).round()).clamp(-32768.0, 32767.0) as i16;
+        }
+        Cow::Owned(out)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedPacket {
     pub payload_type: PayloadType,
@@ -116,33 +172,74 @@ impl ImaAdpcmEncoderState {
     }
 }
 
+pub fn default_opus_bitrate(channels: ChannelMode) -> u32 {
+    match channels {
+        ChannelMode::Stereo => 128_000,
+        ChannelMode::Mono => 64_000,
+    }
+}
+
+pub fn sanitize_opus_bitrate(bps: u32) -> u32 {
+    bps.clamp(32_000, 320_000)
+}
+
+pub fn sanitize_opus_frame_ms(ms: u32) -> u32 {
+    if ms >= 15 {
+        20
+    } else {
+        10
+    }
+}
+
 pub struct OpusStreamEncoder {
     encoder: OpusEncoder,
     channels: ChannelMode,
+    bitrate_bps: u32,
+    target_frame_ms: u32,
     pcm_f32: Vec<f32>,
+    pending_f32: Vec<f32>,
     packet_buf: Vec<u8>,
 }
 
 impl OpusStreamEncoder {
     pub fn new(channels: ChannelMode) -> Result<Self> {
+        Self::new_configured(channels, default_opus_bitrate(channels), 10)
+    }
+
+    pub fn new_configured(
+        channels: ChannelMode,
+        bitrate_bps: u32,
+        target_frame_ms: u32,
+    ) -> Result<Self> {
+        let bitrate_bps = sanitize_opus_bitrate(bitrate_bps);
+        let target_frame_ms = sanitize_opus_frame_ms(target_frame_ms);
         let mut encoder =
             OpusEncoder::new(48_000, channels.count(), Application::RestrictedLowDelay)
                 .map_err(|e| anyhow::anyhow!("failed to init OpusEncoder: {e:?}"))?;
-        encoder.bitrate_bps = match channels {
-            ChannelMode::Stereo => 128_000,
-            ChannelMode::Mono => 64_000,
-        };
+        encoder.bitrate_bps = bitrate_bps as i32;
         Ok(Self {
             encoder,
             channels,
+            bitrate_bps,
+            target_frame_ms,
             pcm_f32: Vec::with_capacity(2880 * 2),
+            pending_f32: Vec::with_capacity(2880 * 2),
             packet_buf: vec![0u8; 1500],
         })
     }
 
-    /// Encodes a `RawAudioFrame` to an Opus packet (resampling to 48 kHz if needed).
-    /// Returns `(opus_frame_count_48k, packet_bytes)`.
-    pub fn encode_frame(&mut self, frame: &RawAudioFrame) -> Result<(u16, &[u8])> {
+    /// Updates the Opus target bitrate in-place without recreating the encoder state.
+    pub fn set_bitrate(&mut self, bps: u32) {
+        let clamped = sanitize_opus_bitrate(bps);
+        self.bitrate_bps = clamped;
+        self.encoder.bitrate_bps = clamped as i32;
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending_f32.clear();
+    }
+
+    fn fill_pcm_f32(&mut self, frame: &RawAudioFrame) -> usize {
         let src_frames = frame.frame_count as usize;
         let ch = self.channels.count();
         let target_frames = nearest_valid_opus_frames(frame.sample_rate, src_frames);
@@ -183,12 +280,41 @@ impl OpusStreamEncoder {
                 }
             }
         }
+        target_frames
+    }
 
+    /// Encodes a `RawAudioFrame` to an Opus packet (resampling to 48 kHz if needed).
+    /// Returns `(opus_frame_count_48k, packet_bytes)`.
+    pub fn encode_frame(&mut self, frame: &RawAudioFrame) -> Result<(u16, &[u8])> {
+        let target_frames = self.fill_pcm_f32(frame);
         let len = self
             .encoder
             .encode(&self.pcm_f32, target_frames, &mut self.packet_buf)
             .map_err(|e| anyhow::anyhow!("Opus encode error: {e:?}"))?;
         Ok((target_frames as u16, &self.packet_buf[..len]))
+    }
+
+    /// Accumulates resampled audio until `target_frame_ms` is reached, then emits one Opus packet.
+    pub fn push_and_encode(&mut self, frame: &RawAudioFrame) -> Result<Option<(u16, &[u8])>> {
+        let src_48k = self.fill_pcm_f32(frame);
+        self.pending_f32.extend_from_slice(&self.pcm_f32);
+        let ch = self.channels.count();
+        let wanted = nearest_valid_opus_frames(48_000, (48_000 * self.target_frame_ms as usize) / 1000);
+        let target_frames = wanted.max(src_48k);
+        let needed_samples = target_frames * ch;
+        if self.pending_f32.len() < needed_samples {
+            return Ok(None);
+        }
+        let len = self
+            .encoder
+            .encode(
+                &self.pending_f32[..needed_samples],
+                target_frames,
+                &mut self.packet_buf,
+            )
+            .map_err(|e| anyhow::anyhow!("Opus encode error: {e:?}"))?;
+        self.pending_f32.drain(..needed_samples);
+        Ok(Some((target_frames as u16, &self.packet_buf[..len])))
     }
 }
 
@@ -205,12 +331,33 @@ fn nearest_valid_opus_frames(sample_rate: u32, src_frames: usize) -> usize {
 pub struct ClientEncoderState {
     pub adpcm: ImaAdpcmEncoderState,
     opus: Option<OpusStreamEncoder>,
+    wire_seq: u32,
 }
 
 impl ClientEncoderState {
     pub fn reset(&mut self) {
         self.adpcm.reset();
         self.opus = None;
+    }
+
+    pub fn set_opus_bitrate(&mut self, bps: u32) {
+        if let Some(enc) = &mut self.opus {
+            enc.set_bitrate(bps);
+        }
+    }
+
+    pub fn note_lagged(&mut self, skipped_frames: u64) {
+        self.adpcm.reset();
+        if let Some(enc) = &mut self.opus {
+            enc.clear_pending();
+        }
+        self.wire_seq = self.wire_seq.wrapping_add(skipped_frames.max(1) as u32);
+    }
+
+    fn next_wire_seq(&mut self) -> u32 {
+        let seq = self.wire_seq;
+        self.wire_seq = self.wire_seq.wrapping_add(1);
+        seq
     }
 
     pub fn encode(
@@ -261,6 +408,92 @@ impl ClientEncoderState {
         }
 
         encode_frame(frame, codec, channels, &mut self.adpcm)
+    }
+
+    /// Encodes a captured frame with per-client Opus frame packing and bitrate control.
+    /// Uses a monotonic per-client `wire_seq` so packed packets never trigger false seq drops.
+    pub fn encode_configured(
+        &mut self,
+        frame: &RawAudioFrame,
+        codec: CodecKind,
+        channels: ChannelMode,
+        opus_frame_ms: u32,
+        opus_bitrate_bps: Option<u32>,
+    ) -> Option<Bytes> {
+        if frame.is_silence || frame.frame_count == 0 || frame.samples.is_empty() {
+            if let Some(enc) = &mut self.opus {
+                enc.clear_pending();
+            }
+            self.adpcm.reset();
+            let seq = self.next_wire_seq();
+            let mut buf = BytesMut::with_capacity(HEADER_LEN + 2);
+            write_header(
+                &mut buf,
+                PayloadType::Silence,
+                channels,
+                seq,
+                frame.timestamp_ms,
+            );
+            buf.put_u16_le(frame.frame_count);
+            return Some(buf.freeze());
+        }
+
+        if codec == CodecKind::Opus {
+            let target_ms = sanitize_opus_frame_ms(opus_frame_ms);
+            let bps = sanitize_opus_bitrate(
+                opus_bitrate_bps.unwrap_or_else(|| default_opus_bitrate(channels)),
+            );
+            let need_init = self
+                .opus
+                .as_ref()
+                .is_none_or(|enc| enc.channels != channels || enc.target_frame_ms != target_ms);
+            if need_init {
+                self.opus = OpusStreamEncoder::new_configured(channels, bps, target_ms).ok();
+            } else if let Some(enc) = &mut self.opus {
+                if enc.bitrate_bps != bps {
+                    enc.set_bitrate(bps);
+                }
+            }
+
+            if let Some(enc) = &mut self.opus {
+                match enc.push_and_encode(frame) {
+                    Ok(Some((opus_frames, pkt))) => {
+                        let seq = self.wire_seq;
+                        self.wire_seq = self.wire_seq.wrapping_add(1);
+                        let mut buf = BytesMut::with_capacity(HEADER_LEN + 2 + pkt.len());
+                        write_header(
+                            &mut buf,
+                            PayloadType::Opus,
+                            channels,
+                            seq,
+                            frame.timestamp_ms,
+                        );
+                        buf.put_u16_le(opus_frames);
+                        buf.extend_from_slice(pkt);
+                        return Some(buf.freeze());
+                    }
+                    Ok(None) => return None,
+                    Err(_) => {}
+                }
+            }
+            let seq = self.next_wire_seq();
+            return Some(encode_frame_with_seq(
+                frame,
+                seq,
+                CodecKind::Pcm16,
+                channels,
+                &mut self.adpcm,
+            ));
+        }
+
+        let seq = self.next_wire_seq();
+        Some(encode_frame_with_seq(
+            frame,
+            seq,
+            codec,
+            channels,
+            &mut self.adpcm,
+        ))
     }
 }
 
@@ -352,13 +585,23 @@ pub fn encode_frame(
     channels: ChannelMode,
     adpcm_state: &mut ImaAdpcmEncoderState,
 ) -> Bytes {
+    encode_frame_with_seq(frame, frame.seq, codec, channels, adpcm_state)
+}
+
+fn encode_frame_with_seq(
+    frame: &RawAudioFrame,
+    seq: u32,
+    codec: CodecKind,
+    channels: ChannelMode,
+    adpcm_state: &mut ImaAdpcmEncoderState,
+) -> Bytes {
     if frame.is_silence || frame.frame_count == 0 || frame.samples.is_empty() {
         let mut buf = BytesMut::with_capacity(HEADER_LEN + 2);
         write_header(
             &mut buf,
             PayloadType::Silence,
             channels,
-            frame.seq,
+            seq,
             frame.timestamp_ms,
         );
         buf.put_u16_le(frame.frame_count);
@@ -375,7 +618,7 @@ pub fn encode_frame(
                 &mut buf,
                 PayloadType::Pcm16,
                 channels,
-                frame.seq,
+                seq,
                 frame.timestamp_ms,
             );
             match channels {
@@ -402,7 +645,7 @@ pub fn encode_frame(
                 &mut buf,
                 PayloadType::ImaAdpcm,
                 channels,
-                frame.seq,
+                seq,
                 frame.timestamp_ms,
             );
             buf.put_u16_le(frame.frame_count);
@@ -812,5 +1055,189 @@ mod tests {
         assert_eq!(dec.payload_type, PayloadType::Opus);
         assert_eq!(dec.frame_count, 480);
         assert_eq!(dec.samples.len(), 960);
+    }
+
+    #[test]
+    fn opus_high_bitrate_and_live_update() {
+        let mut state = ClientEncoderState::default();
+        let mut sizes_128 = Vec::new();
+        for seq in 0..5u32 {
+            let frame = sine_stereo_frame(seq, 480);
+            let pkt = state
+                .encode_configured(&frame, CodecKind::Opus, ChannelMode::Stereo, 10, Some(128_000))
+                .expect("10 ms frame emits immediately");
+            let dec = decode_packet(&pkt).unwrap();
+            assert_eq!(dec.seq, seq);
+            assert_eq!(dec.frame_count, 480);
+            sizes_128.push(pkt.len());
+        }
+
+        // Switch bitrate mid-stream without resetting encoder
+        state.set_opus_bitrate(256_000);
+        let mut sizes_256 = Vec::new();
+        for seq in 5..10u32 {
+            let frame = sine_stereo_frame(seq, 480);
+            let pkt = state
+                .encode_configured(&frame, CodecKind::Opus, ChannelMode::Stereo, 10, Some(256_000))
+                .expect("10 ms frame emits immediately");
+            let dec = decode_packet(&pkt).unwrap();
+            assert_eq!(dec.seq, seq);
+            assert_eq!(dec.frame_count, 480);
+            sizes_256.push(pkt.len());
+        }
+
+        let avg_128: usize = sizes_128.iter().sum::<usize>() / sizes_128.len();
+        let avg_256: usize = sizes_256.iter().sum::<usize>() / sizes_256.len();
+        assert!(
+            avg_256 > avg_128,
+            "expected 256 kbps packets ({avg_256} B) to exceed 128 kbps ({avg_128} B)"
+        );
+    }
+
+    #[test]
+    fn opus_20ms_packing_48k_and_44k1() {
+        let mut state = ClientEncoderState::default();
+        let mut emitted = Vec::new();
+        for seq in 0..4u32 {
+            let frame = sine_stereo_frame(seq, 480);
+            if let Some(pkt) =
+                state.encode_configured(&frame, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            {
+                emitted.push(decode_packet(&pkt).unwrap());
+            }
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(emitted[0].seq, 0);
+        assert_eq!(emitted[0].frame_count, 960);
+        assert_eq!(emitted[0].samples.len(), 1920);
+        assert_eq!(emitted[1].seq, 1);
+        assert_eq!(emitted[1].frame_count, 960);
+
+        // Also test 44.1 kHz resampling + 20 ms packing
+        state.reset();
+        let mut samples_44k = Vec::with_capacity(441 * 2);
+        for i in 0..441usize {
+            let t = i as f64 / 44100.0;
+            let v = ((TAU * 440.0 * t).sin() * 12000.0) as i16;
+            samples_44k.push(v);
+            samples_44k.push(v);
+        }
+        let f0 = RawAudioFrame {
+            seq: 0,
+            timestamp_ms: 0,
+            sample_rate: 44100,
+            samples: samples_44k.clone(),
+            frame_count: 441,
+            is_silence: false,
+        };
+        let f1 = RawAudioFrame {
+            seq: 1,
+            timestamp_ms: 10,
+            sample_rate: 44100,
+            samples: samples_44k,
+            frame_count: 441,
+            is_silence: false,
+        };
+        assert!(state
+            .encode_configured(&f0, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            .is_none());
+        let pkt = state
+            .encode_configured(&f1, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            .expect("second 44.1 kHz 10 ms frame completes 20 ms Opus packet");
+        let dec = decode_packet(&pkt).unwrap();
+        assert_eq!(dec.frame_count, 960);
+    }
+
+    #[test]
+    fn opus_silence_flushes_pending_without_reset() {
+        let mut state = ClientEncoderState::default();
+        let f0 = sine_stereo_frame(0, 480);
+        // First 10 ms buffered in 20 ms mode
+        assert!(state
+            .encode_configured(&f0, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            .is_none());
+
+        // Silence clears pending partial samples without destroying encoder
+        let silence = RawAudioFrame {
+            seq: 1,
+            timestamp_ms: 10,
+            sample_rate: 48000,
+            samples: Vec::new(),
+            frame_count: 480,
+            is_silence: true,
+        };
+        let sil_pkt = state
+            .encode_configured(&silence, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            .expect("silence emits immediately");
+        let sil_dec = decode_packet(&sil_pkt).unwrap();
+        assert_eq!(sil_dec.payload_type, PayloadType::Silence);
+        assert_eq!(sil_dec.seq, 0);
+        assert!(state.opus.is_some());
+
+        // Next 10 ms frame must wait for a second 10 ms frame rather than combining with stale pre-silence audio
+        assert!(state
+            .encode_configured(&f0, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            .is_none());
+        let pkt = state
+            .encode_configured(&f0, CodecKind::Opus, ChannelMode::Stereo, 20, Some(128_000))
+            .expect("second frame emits 20 ms packet");
+        assert_eq!(decode_packet(&pkt).unwrap().seq, 1);
+    }
+
+    #[test]
+    fn note_lagged_advances_wire_seq() {
+        let mut state = ClientEncoderState::default();
+        let f0 = sine_stereo_frame(0, 480);
+        let p0 = state
+            .encode_configured(&f0, CodecKind::Opus, ChannelMode::Stereo, 10, Some(128_000))
+            .unwrap();
+        assert_eq!(decode_packet(&p0).unwrap().seq, 0);
+
+        state.note_lagged(4);
+        let p1 = state
+            .encode_configured(&f0, CodecKind::Opus, ChannelMode::Stereo, 10, Some(128_000))
+            .unwrap();
+        assert_eq!(decode_packet(&p1).unwrap().seq, 5);
+    }
+
+    #[test]
+    fn volume_to_gain_uses_quadratic_taper() {
+        assert_eq!(volume_to_gain(100, false), 1.0);
+        assert!((volume_to_gain(50, false) - 0.25).abs() < 1e-6);
+        assert_eq!(volume_to_gain(0, false), 0.0);
+        assert_eq!(volume_to_gain(80, true), 0.0);
+    }
+
+    #[test]
+    fn gain_smoother_borrows_unity_zeroes_mute_and_ramps_smoothly() {
+        let mut smoother = GainSmoother::default();
+        let frame = sine_stereo_frame(0, 480);
+
+        // Unity gain borrows without allocation/modification
+        let unity = smoother.process(&frame, 1.0);
+        assert!(matches!(unity, Cow::Borrowed(_)));
+
+        // Ramp from 1.0 down to 0.0 should taper monotonically relative to original magnitude
+        let ramped = smoother.process(&frame, 0.0);
+        assert!(matches!(ramped, Cow::Owned(_)));
+        assert_eq!(ramped.samples[ramped.samples.len() - 1], 0);
+        assert_eq!(ramped.samples[ramped.samples.len() - 2], 0);
+
+        // Sustained 0.0 zeros all samples
+        let muted = smoother.process(&frame, 0.0);
+        assert!(muted.samples.iter().all(|&s| s == 0));
+
+        // Ramp from 0.0 up to 0.5 reaches half amplitude by end of frame
+        let f_const = RawAudioFrame {
+            seq: 1,
+            timestamp_ms: 10,
+            sample_rate: 48_000,
+            samples: vec![10_000i16; 20],
+            frame_count: 10,
+            is_silence: false,
+        };
+        let up = smoother.process(&f_const, 0.5);
+        assert_eq!(up.samples[0], 500);
+        assert_eq!(up.samples[up.samples.len() - 1], 5000);
     }
 }

@@ -75,6 +75,23 @@ fn select_render_device(enumerator: &DeviceEnumerator, query: Option<&str>) -> R
     Err(anyhow!("no active playback device matching '{q}'"))
 }
 
+fn elevate_capture_thread_priority() {
+    const THREAD_PRIORITY_HIGHEST: i32 = 2;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> *mut core::ffi::c_void;
+        fn SetThreadPriority(h_thread: *mut core::ffi::c_void, n_priority: i32) -> i32;
+    }
+    // SAFETY: GetCurrentThread returns a pseudo-handle to the calling thread, and
+    // SetThreadPriority with THREAD_PRIORITY_HIGHEST safely requests elevated scheduling.
+    unsafe {
+        let handle = GetCurrentThread();
+        if SetThreadPriority(handle, THREAD_PRIORITY_HIGHEST) == 0 {
+            debug!("failed to elevate WASAPI capture thread priority");
+        }
+    }
+}
+
 pub fn run_wasapi_capture(
     config: CaptureConfig,
     tx: broadcast::Sender<Arc<RawAudioFrame>>,
@@ -82,6 +99,7 @@ pub fn run_wasapi_capture(
     telemetry: Arc<AudioTelemetry>,
     shutdown: watch::Receiver<bool>,
 ) {
+    elevate_capture_thread_priority();
     if let Err(err) = initialize_mta().ok() {
         warn!(?err, "COM MTA initialization returned an error");
     }
@@ -190,6 +208,7 @@ fn capture_session(
     audio_client.start_stream()?;
 
     let mut last_frame_time = Instant::now();
+    let mut last_active_frame_at: Option<Instant> = None;
     let frame_period = Duration::from_millis(config.frame_ms as u64);
 
     let result: Result<()> = (|| {
@@ -200,6 +219,7 @@ fn capture_session(
                     // Normal in WASAPI loopback when no audio is playing on Windows
                     if last_frame_time.elapsed() >= frame_period && detector.tick_idle() {
                         last_frame_time = Instant::now();
+                        last_active_frame_at = None;
                         let ts_ms = start.elapsed().as_millis() as u64;
                         telemetry.mark_silent();
                         let frame = Arc::new(RawAudioFrame {
@@ -239,8 +259,15 @@ fn capture_session(
 
                     if let Some(is_silence) = detector.observe(&samples) {
                         if is_silence {
+                            last_active_frame_at = None;
                             telemetry.mark_silent();
                         } else {
+                            let now = Instant::now();
+                            if let Some(prev) = last_active_frame_at {
+                                let gap_ms = prev.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                telemetry.record_capture_gap_ms(gap_ms);
+                            }
+                            last_active_frame_at = Some(now);
                             telemetry.update_from_stereo_i16(&samples);
                         }
                         let frame = Arc::new(RawAudioFrame {
